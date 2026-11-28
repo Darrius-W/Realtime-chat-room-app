@@ -144,7 +144,7 @@ export default function useChatSocket({
 
     // Temporarily acts as persistence storage for chats and saves incoming
     // requests/messages to load them when logging back in
-    const onSync = ({ incoming = [], outgoing = [], active = [] }) => {
+    const onSync = ({ incoming = [], outgoing = [], active = [], groups = [] }) => {
       setConversations((prev) => {
         const next = { ...prev };
         incoming.forEach(({ room, partner }) => {
@@ -171,6 +171,25 @@ export default function useChatSocket({
         active.forEach(({ room, partner }) => {
           if (next[room]) return;
           next[room] = makeConversation({ id: room, name: partner, state: "active" });
+        });
+        groups.forEach((room) => {
+          if (!joinedGroupsRef.current.has(room)) {
+            joinedGroupsRef.current.add(room);
+            socket.emit('join', { userName: currentUser.name, room });
+          }
+          if (next[room]) return;
+          const displayName = room
+            .replace(/^group_/, '')
+            .replace(/_/g, ' ')
+            .replace(/\b\w/g, (c) => c.toUpperCase());
+
+          next[room] = makeConversation({
+            id: room,
+            name: displayName,
+            info: "Group Chat Rooms",
+            isGroup: true,
+            messages: [systemMessage(`Reconnected to "${displayName}".`)]
+          });
         });
         return next;
       });

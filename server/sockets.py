@@ -1,8 +1,18 @@
+import json
+import logging
+import functools
+from flask import request
 from flask_socketio import join_room, leave_room, emit
-from server.extensions import socketio
+from redis.exceptions import RedisError
+from server.extensions import socketio, redis_client
 
-rooms = {} # Temporary server memory for group chats
-private_chats = {} # Temporary server memory for one-on-one chats
+logger = logging.getLogger(__name__)
+
+# Auto-expire unanswered pending chat requests after 7 days (in seconds)
+PENDING_REQUEST_TTL = 604800
+
+# Safe TTL disconnect from room session for single member
+SID_TTL = 86400
 
 # Creates a standardized private room ID by sorting and meshing both usernames alphabetically
 def make_private_id(a, b):
@@ -12,7 +22,6 @@ def make_private_id(a, b):
 # Retrieves the username of the chat partner for sidebar display and notifications
 def other_user(chat, me):
     return next(u for u in chat['users'] if u.lower() != me.lower())
-
 
 # Sends broadcasted event to both participants by looping through the users in the private chat
 def notify_users(chat, event, payload):
@@ -27,13 +36,70 @@ def chat_payload(room, chat):
 def is_personal_room(room):
     return not room.startswith(('private_', 'group_'))
 
-# Scans temporary server memory for a user's chats and sorts them into incoming,
+
+# ------------------------------------------------------- Redis storage helpers
+
+# Converts raw byte strings returned by redis into readable python strings
+def _text(value):
+    return value.decode('utf-8') if isinstance(value, bytes) else value
+
+# Wraps a socket handler so a Redis outage is logged and reported to the user
+# instead of silently killing the event (the page would otherwise just do nothing)
+def redis_guard(notify=True):
+    def decorator(handler):
+        @functools.wraps(handler)
+        def wrapper(data=None):
+            try:
+                return handler(data)
+            except RedisError:
+                logger.exception("Redis error in %s", handler.__name__)
+                if notify:
+                    emit('chat_error', {'message': 'Server storage is unavailable. Please try again.'})
+        return wrapper
+    return decorator
+
+# Retrieves a private chat dictionary from Redis and deserializes the users list
+def get_private_chat(room):
+    raw = redis_client.hgetall(f"private_chat:{room}")
+    if not raw:
+        return None
+    data = {_text(k): _text(v) for k, v in raw.items()}
+    data['users'] = json.loads(data['users'])
+    return data
+
+# Saves or updates a private chat in Redis and indexes the room under both users
+def save_private_chat(room, users, requester, status):
+    redis_client.hset(f"private_chat:{room}", mapping={
+        'users': json.dumps(users),
+        'requester': requester,
+        'status': status
+    })
+    for u in users:
+        redis_client.sadd(f"user_chats:{u.lower()}", room)
+
+    if status == 'pending':
+        redis_client.expire(f"private_chat:{room}", PENDING_REQUEST_TTL)
+    else:
+        redis_client.persist(f"private_chat:{room}")
+
+# Deletes a declined private chat from Redis and cleans up both users' room indexes
+def delete_private_chat(room, users):
+    redis_client.delete(f"private_chat:{room}")
+    for u in users:
+        redis_client.srem(f"user_chats:{u.lower()}", room)
+
+
+# Scans Redis memory for a user's chats and sorts them into incoming,
 # outgoing, and active lists to rebuild their sidebar on reconnect
 def build_sync(username):
     me = username.lower()
     incoming, outgoing, active = [], [], []
-    for room, chat in private_chats.items():
-        if me not in [u.lower() for u in chat['users']]:
+    room_ids = redis_client.smembers(f"user_chats:{me}")
+
+    for room in room_ids:
+        chat = get_private_chat(room)
+        if not chat:
+            redis_client.srem(f"user_chats:{me}", room)
             continue
         partner = other_user(chat, me)
         if chat['status'] == 'active':
@@ -42,7 +108,9 @@ def build_sync(username):
             outgoing.append({'room': room, 'partner': partner})
         else:
             incoming.append({'room': room, 'partner': partner})
-    return {'incoming': incoming, 'outgoing': outgoing, 'active': active}
+
+    groups = list(redis_client.smembers(f"user_groups:{me}"))
+    return {'incoming': incoming, 'outgoing': outgoing, 'active': active, 'groups': groups}
 
 
 # ---------------------------------------------------------------- messaging
@@ -50,6 +118,7 @@ def build_sync(username):
 # Acts as the main messaging checkpoint, verifying route and member validity,
 # packaging and sending messages to the right room
 @socketio.on('message')
+@redis_guard()
 def handle_message(data):
     room = data['room']
     message = data['currMsg']
@@ -63,7 +132,7 @@ def handle_message(data):
     }
 
     if room.startswith('private_'):
-        chat = private_chats.get(room)
+        chat = get_private_chat(room)
         allowed = (
             chat is not None
             and chat['status'] == 'active'
@@ -82,6 +151,7 @@ def handle_message(data):
 
 # Handles message requests by validating usernames, checking if a chat already exists, and sending a chat invitation to the receiver
 @socketio.on('chat_request')
+@redis_guard()
 def handle_chat_request(data):
     sender = (data.get('from') or '').strip()
     target = (data.get('to') or '').strip()
@@ -94,7 +164,7 @@ def handle_chat_request(data):
         return
 
     room = make_private_id(sender, target)
-    chat = private_chats.get(room)
+    chat = get_private_chat(room)
 
     if chat:
         if chat['status'] == 'active':
@@ -104,27 +174,24 @@ def handle_chat_request(data):
             emit('chat_error', {'message': f'You already sent {target} a request.'})
         else:
             # They had already asked us, so asking back counts as accepting
-            chat['status'] = 'active'
+            save_private_chat(room, chat['users'], chat['requester'], 'active')
             notify_users(chat, 'chat_accepted', chat_payload(room, chat))
         return
 
-    private_chats[room] = {
-        'users': [sender, target],
-        'requester': sender,
-        'status': 'pending'
-    }
+    save_private_chat(room, [sender, target], sender, 'pending')
     socketio.emit('chat_request_sent', {'room': room, 'to': target}, room=sender.lower())
     socketio.emit('chat_request_received', {'room': room, 'from': sender}, room=target.lower())
 
 # Handles user chat invitation responses by validating permissions,
 # catching invalid requests, and executing the accept or decline action
 @socketio.on('chat_response')
+@redis_guard()
 def handle_chat_response(data):
     room = data.get('room')
     responder = (data.get('userName') or '').strip()
     accept = bool(data.get('accept'))
 
-    chat = private_chats.get(room)
+    chat = get_private_chat(room)
 
     # Only the invited user (not the requester) can answer a pending request
     valid = (
@@ -138,28 +205,30 @@ def handle_chat_response(data):
         return
 
     if accept:
-        chat['status'] = 'active'
+        save_private_chat(room, chat['users'], chat['requester'], 'active')
         notify_users(chat, 'chat_accepted', chat_payload(room, chat))
     else:
-        del private_chats[room]
+        delete_private_chat(room, chat['users'])
         notify_users(chat, 'chat_declined', {'room': room, 'by': responder})
 
 
 # -------------------------------------------------------------- room joining
 
 # Handles room joins by connecting the user to the socket channel,
-# updating the member list, syncing offline chats on login, or announcing group arrivals
+# tracking their session ID for disconnect cleanup, and syncing offline chats
 @socketio.on('join')
 def on_join(data):
     username = data['userName']
     room = data['room']
+    sid = request.sid
     join_room(room)
 
-    if room not in rooms:
-        rooms[room] = []
-    if username not in rooms[room]:
-        rooms[room].append(username)
+    # Track this socket connection's username and joined rooms for automatic disconnect cleanup
+    redis_client.setex(f"sid_user:{sid}", SID_TTL, username)
+    redis_client.sadd(f"sid_rooms:{sid}", room)
+    redis_client.expire(f"sid_rooms:{sid}", SID_TTL)
 
+    redis_client.sadd(f"room_members:{room}", username)
     update_members(room)
 
     if is_personal_room(room):
@@ -167,6 +236,7 @@ def on_join(data):
         emit('sync_chats', build_sync(username))
 
     if room.startswith('group_'):
+        redis_client.sadd(f"user_groups:{username.lower()}", room)
         socketio.emit('received_message', {
             'room': room,
             'message': f'{username} has entered the room.',
@@ -180,14 +250,15 @@ def on_join(data):
 def on_leave(data):
     username = data['userName']
     room = data['room']
+    sid = request.sid
     leave_room(room)
 
-    if room in rooms and username in rooms[room]:
-        rooms[room].remove(username)
-
+    redis_client.srem(f"sid_rooms:{sid}", room)
+    redis_client.srem(f"room_members:{room}", username)
     update_members(room)
 
     if room.startswith('group_'):
+        redis_client.srem(f"user_groups:{username.lower()}", room)
         socketio.emit('received_message', {
             'room': room,
             'message': f'{username} has left the room.',
@@ -195,13 +266,37 @@ def on_leave(data):
             'status': 'active'
         }, room=room)
 
+# Automatically cleans up ghost users from all joined rooms if their browser closes or Wi-Fi drops
+@socketio.on('disconnect')
+def on_disconnect():
+    sid = request.sid
+    username = redis_client.get(f"sid_user:{sid}")
+    joined_rooms = redis_client.smembers(f"sid_rooms:{sid}")
+
+    if username and joined_rooms:
+        for room in joined_rooms:
+            redis_client.srem(f"room_members:{room}", username)
+            update_members(room)
+
+            if room.startswith('group_'):
+                socketio.emit('received_message', {
+                    'room': room,
+                    'message': f'{username} has left the room.',
+                    'sender': 'System',
+                    'status': 'active'
+                }, room=room)
+
+    redis_client.delete(f"sid_user:{sid}", f"sid_rooms:{sid}")
+
 # Dynamically updates room roster when users join or leave
 def update_members(room):
-    member_list = rooms.get(room, [])
+    member_list = sorted(_text(m) for m in redis_client.smembers(f"room_members:{room}"))
     socketio.emit('updateMems', {'room': room, 'members': member_list}, room=room)
 
 # Broadcasts to the room when a user is typing a message
+# (notify=False: a dropped typing indicator isn't worth an error popup on every keystroke)
 @socketio.on('typing')
+@redis_guard(notify=False)
 def handle_typing(data):
     room = data['room']
     username = data['username']
@@ -209,7 +304,7 @@ def handle_typing(data):
     payload = {'room': room, 'username': username, 'isTyping': is_typing}
 
     if room.startswith('private_'):
-        chat = private_chats.get(room)
+        chat = get_private_chat(room)
         if chat and chat['status'] == 'active':
             notify_users(chat, 'updateTyping', payload)
         return
