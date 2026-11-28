@@ -40,25 +40,20 @@ export default function Signup({ onSignup, onSwitchToLogin }) {
       setIsSubmitting(true);
       const rawSvgCode = multiavatar(cleanName);
 
-      // Pull existing accounts from local storage, otherwise initialize empty storage array
-      const existingUsers = JSON.parse(localStorage.getItem("local_users") || "[]");
+      const response = await fetch("http://127.0.0.1:5000/newUser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          userName: cleanName,
+          userPassword: passwordInput
+        })
+      });
+      const result = await response.json().catch(() => ({}));
 
-      // Check if username taken, if so return error
-      const userExists = existingUsers.some(u => u.userName === cleanName);
-      if (userExists){
-        throw new Error("ERROR: Username Taken");
+      if (!response.ok) {
+        throw new Error(result.message || "Registration failed. Please try again.");
       }
 
-      // Create new user account using user input and store in local database storage
-      const newUser = {
-        userName: cleanName,
-        userPassword: passwordInput
-      };
-
-      existingUsers.push(newUser);
-      localStorage.setItem("local_users", JSON.stringify(existingUsers));
-
-      // Execute signup function callback
       await onSignup({
         name: cleanName,
         password: passwordInput,

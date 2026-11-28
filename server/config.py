@@ -5,6 +5,9 @@ from dotenv import load_dotenv
 # Locate and read .env
 load_dotenv()
 
+from dotenv import find_dotenv
+print("ENV FILE:", find_dotenv())
+
 '''
 Configuration Class: Extracts sensitive data from system ennvironment. Used to isolate 
 system settings from logical operations 

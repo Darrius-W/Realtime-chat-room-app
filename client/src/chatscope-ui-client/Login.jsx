@@ -1,5 +1,4 @@
 import { useState } from 'react';
-import axios from "axios";
 import multiavatar from '@multiavatar/multiavatar';
 
 export default function Login({ onLogin, onSwitchToSignup }) {
@@ -28,22 +27,19 @@ export default function Login({ onLogin, onSwitchToSignup }) {
       setIsSubmitting(true);
       const rawSvgCode = multiavatar(cleanName);
 
-      /*
-      // Backend request
-      const response = await axios.post("/LoginUser", {
-        userName: cleanName,
-        userPassword: passwordInput,
-      })
-      */
-      // Set up local storage connection for account authentication
-      const existingUsers = JSON.parse(localStorage.getItem("local_users") || "[]");
+      const response = await fetch("http://127.0.0.1:5000/LoginUser", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          userName: cleanName,
+          userPassword: passwordInput
+        })
+      });
+      const result = await response.json().catch(() => ({}));
 
-      // Find user in local storage
-      const foundUser = existingUsers.find(u => u.userName === cleanName);
-
-      // Verify if user exists and password matches
-      if (!foundUser || foundUser.userPassword !== passwordInput){
-        throw new Error("Invalid credentials configuration.");
+      if (!response.ok) {
+        throw new Error(result.message || "Invalid username or password. Please try again.");
       }
 
       await onLogin({
@@ -51,7 +47,7 @@ export default function Login({ onLogin, onSwitchToSignup }) {
         password: passwordInput,
         avatar: `data:image/svg+xml;utf8,${encodeURIComponent(rawSvgCode)}`
       });
-      
+
     } catch (err) {
       setErrorMessage(err?.message || "Invalid username or password. Please try again.");
     } finally {

@@ -1,16 +1,19 @@
 # Environment variables and secrets
-server/.env
-server/.env.development
-server/.env.production
-server/.env.local
+.env
+.env.*
 *.local
-!server/.env.example
+!.env.example
 
 # Python
+venv/
 .venv/
 instance/
 __pycache__/
 .history/
+
+# Local databases
+*.db
+*.sqlite3
 
 # JavaScript / Node.js
 node_modules/
@@ -22,13 +25,12 @@ logs
 *.log
 npm-debug.log*
 yarn-debug.log*
-yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
 # IDEs and Editors
 .vscode/*
-!.vscode/setting.json
+!.vscode/settings.json
 !.vscode/launch.json
 !.vscode/c_cpp_properties.json
 !.vscode/extensions.json

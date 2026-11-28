@@ -17,11 +17,10 @@ def add_user():
     # Pulls POST data from user signup form to create a new user using submitted data
     data = request.get_json()
     username = data.get('userName', '').strip()
-    email = data.get('userEmail', '').strip()
     raw_password = data.get('userPassword', '')
 
     # Identifies if user data already exists to avoid data duplication by querying the database
-    if User.filter_by(name=username).first():
+    if User.query.filter_by(name=username).first():
         return jsonify({'message': "Error: Username Taken"}), 401
 
     # Enforces authentication character minimums in the backend
@@ -29,11 +28,11 @@ def add_user():
         return jsonify({'message': "Security bounds validation mismatch. Minimum 6 chars required."}), 400
 
     # Never stores raw passwords; enforces security using a hashing algorithm to secure the password
-    salt = bcrypt.gen_salt()
+    salt = bcrypt.gensalt()
     hashed_password = bcrypt.hashpw(raw_password.encode('utf-8'), salt)
 
     # Creates new user object, stages, and stores new user in the database
-    new_user = User(name=username, email=email, password=hashed_password.decode('utf-8'))
+    new_user = User(name=username, password=hashed_password.decode('utf-8'))
     db.session.add(new_user)
     db.session.commit()
     return jsonify({'message': "User added successfully"}), 201

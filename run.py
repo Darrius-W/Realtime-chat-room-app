@@ -11,6 +11,7 @@ def create_app():
     app = Flask(__name__, static_folder='static') # create main Flask server and tell it where to find frontend files
 
     app.config.from_object(Config) # feed environment variables and secret settings into server
+    print("CONFIG URI:", app.config["SQLALCHEMY_DATABASE_URI"])
 
     # Plug empty framework tools into this active server
     db.init_app(app)
