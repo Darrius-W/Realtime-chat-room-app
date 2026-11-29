@@ -1,12 +1,14 @@
 import json
 import logging
 import functools
+from datetime import datetime, timedelta, timezone
 from flask import request, session
 from flask_socketio import join_room, leave_room, emit, rooms
 from redis.exceptions import RedisError
 from server.extensions import socketio, redis_client, db
 from sqlalchemy.exc import SQLAlchemyError
-from server.models import Message
+from sqlalchemy import func, or_
+from server.models import Message, User, Chat, GroupMember
 
 logger = logging.getLogger(__name__)
 
@@ -79,67 +81,104 @@ def redis_guard(notify=True):
         def wrapper(data=None):
             try:
                 return handler(data)
-            except RedisError:
-                logger.exception("Redis error in %s", handler.__name__)
+            except (RedisError, SQLAlchemyError) as exc:
+                if isinstance(exc, SQLAlchemyError):
+                    db.session.rollback()
+                logger.exception("Storage error in %s", handler.__name__)
                 if notify:
                     emit('chat_error', {'message': 'Server storage is unavailable. Please try again.'})
         return wrapper
     return decorator
 
-# Retrieves a private chat dictionary from Redis and deserializes the users list
+# Converts a Chat row into the dict the handlers already expect
+def _chat_to_dict(c):
+    return {'users': [c.user_a, c.user_b], 'requester': c.requester, 'status': c.status}
+
+# Pending requests older than the TTL count as expired
+def _is_expired(c):
+    age_limit = datetime.now(timezone.utc) - timedelta(seconds=PENDING_REQUEST_TTL)
+    return c.status == 'pending' and c.created_at < age_limit
+
+# Retrieves a private chat from Postgres (None if missing or an expired request)
 def get_private_chat(room):
-    raw = redis_client.hgetall(f"private_chat:{room}")
-    if not raw:
+    c = db.session.get(Chat, room)
+    if c is None:
         return None
-    data = {_text(k): _text(v) for k, v in raw.items()}
-    data['users'] = json.loads(data['users'])
-    return data
+    if _is_expired(c):
+        db.session.delete(c)
+        db.session.commit()
+        return None
+    return _chat_to_dict(c)
 
-# Saves or updates a private chat in Redis and indexes the room under both users
+# Creates a chat, or updates the status of an existing one
 def save_private_chat(room, users, requester, status):
-    redis_client.hset(f"private_chat:{room}", mapping={
-        'users': json.dumps(users),
-        'requester': requester,
-        'status': status
-    })
-    for u in users:
-        redis_client.sadd(f"user_chats:{u.lower()}", room)
-
-    if status == 'pending':
-        redis_client.expire(f"private_chat:{room}", PENDING_REQUEST_TTL)
+    c = db.session.get(Chat, room)
+    if c is None:
+        db.session.add(Chat(room=room, user_a=users[0], user_b=users[1],
+                            requester=requester, status=status))
     else:
-        redis_client.persist(f"private_chat:{room}")
+        c.status = status
+    db.session.commit()
 
-# Deletes a declined private chat from Redis and cleans up both users' room indexes
+# Deletes a declined chat
 def delete_private_chat(room, users):
-    redis_client.delete(f"private_chat:{room}")
-    for u in users:
-        redis_client.srem(f"user_chats:{u.lower()}", room)
+    db.session.execute(db.delete(Chat).where(Chat.room == room))
+    db.session.commit()
 
-
-# Scans Redis memory for a user's chats and sorts them into incoming,
-# outgoing, and active lists to rebuild their sidebar on reconnect
+# Rebuilds a user's sidebar: incoming, outgoing and active chats plus groups
 def build_sync(username):
     me = username.lower()
     incoming, outgoing, active = [], [], []
-    room_ids = redis_client.smembers(f"user_chats:{me}")
 
-    for room in room_ids:
-        chat = get_private_chat(room)
-        if not chat:
-            redis_client.srem(f"user_chats:{me}", room)
+    rows = db.session.scalars(
+        db.select(Chat).where(
+            or_(func.lower(Chat.user_a) == me, func.lower(Chat.user_b) == me)
+        )
+    ).all()
+
+    for c in rows:
+        if _is_expired(c):
             continue
+        chat = _chat_to_dict(c)
         partner = other_user(chat, me)
         if chat['status'] == 'active':
-            active.append({'room': room, 'partner': partner})
+            active.append({'room': c.room, 'partner': partner})
         elif chat['requester'].lower() == me:
-            outgoing.append({'room': room, 'partner': partner})
+            outgoing.append({'room': c.room, 'partner': partner})
         else:
-            incoming.append({'room': room, 'partner': partner})
+            incoming.append({'room': c.room, 'partner': partner})
 
-    groups = list(redis_client.smembers(f"user_groups:{me}"))
+    groups = get_user_groups(me)
     return {'incoming': incoming, 'outgoing': outgoing, 'active': active, 'groups': groups}
 
+# Looks up a registered username case-insensitively; returns the stored name or None
+def find_registered_username(name):
+    return db.session.scalar(
+        db.select(User.name).where(func.lower(User.name) == name.lower())
+    )
+
+# Records that a user belongs to a group (does nothing if they already do)
+def add_group_member(room, username):
+    key = (room, username.lower())
+    if db.session.get(GroupMember, key) is None:
+        db.session.add(GroupMember(room=room, username=username.lower()))
+        db.session.commit()
+
+# Removes a user from a group
+def remove_group_member(room, username):
+    db.session.execute(
+        db.delete(GroupMember).where(
+            GroupMember.room == room,
+            GroupMember.username == username.lower()
+        )
+    )
+    db.session.commit()
+
+# Lists the groups a user belongs to
+def get_user_groups(username):
+    return list(db.session.scalars(
+        db.select(GroupMember.room).where(GroupMember.username == username.lower())
+    ).all())
 
 # ---------------------------------------------------------------- messaging
 
@@ -220,6 +259,17 @@ def handle_chat_request(data):
         emit('chat_error', {'message': "You can't start a chat with yourself."})
         return
 
+    try:
+        registered_name = find_registered_username(target)
+    except SQLAlchemyError:
+        logger.exception("User lookup failed for %s", target)
+        emit('chat_error', {'message': 'Could not look up that user. Please try again.'})
+        return
+    if registered_name is None:
+        emit('chat_error', {'message': f'User "{target}" does not exist.'})
+        return
+    target = registered_name
+
     room = make_private_id(sender, target)
     chat = get_private_chat(room)
 
@@ -274,6 +324,7 @@ def handle_chat_response(data):
 # Handles room joins by connecting the user to the socket channel,
 # tracking their session ID for disconnect cleanup, and syncing offline chats
 @socketio.on('join')
+@redis_guard()
 def on_join(data):
     username = session_user()
     if not username:
@@ -298,7 +349,7 @@ def on_join(data):
         emit('sync_chats', build_sync(username))
 
     if room.startswith('group_'):
-        redis_client.sadd(f"user_groups:{username.lower()}", room)
+        add_group_member(room, username)
 
         # Send the group's recent messages to the user who just joined
         try:
@@ -326,6 +377,7 @@ def on_connect():
 # Handles room disconnections by removing the user from the socket channel,
 # cleaning up the member list, and alerting group chats that the user left
 @socketio.on('leave')
+@redis_guard()
 def on_leave(data):
     username = session_user()
     room = data['room']
@@ -337,7 +389,7 @@ def on_leave(data):
     update_members(room)
 
     if room.startswith('group_'):
-        redis_client.srem(f"user_groups:{username.lower()}", room)
+        remove_group_member(room, username)
         socketio.emit('received_message', {
             'room': room,
             'message': f'{username} has left the room.',
