@@ -1,4 +1,5 @@
 from flask import Blueprint, request, jsonify, session, send_from_directory, current_app
+from sqlalchemy import func
 import bcrypt
 from server.extensions import db
 from server.models import User
@@ -20,8 +21,8 @@ def add_user():
     raw_password = data.get('userPassword', '')
 
     # Identifies if user data already exists to avoid data duplication by querying the database
-    if User.query.filter_by(name=username).first():
-        return jsonify({'message': "Error: Username Taken"}), 401
+    if User.query.filter(func.lower(User.name) == username.lower()).first():
+        return jsonify({'message': "Error: Username Taken"}), 409
 
     # Enforces authentication character minimums in the backend
     if len(username) < 6 or len(raw_password) < 6:
@@ -35,6 +36,7 @@ def add_user():
     new_user = User(name=username, password=hashed_password.decode('utf-8'))
     db.session.add(new_user)
     db.session.commit()
+    session['userName'] = new_user.name 
     return jsonify({'message': "User added successfully"}), 201
 
 # Route validates and authenticates an existing user by comparing user-submitted credentials to database values
@@ -46,7 +48,7 @@ def login():
     raw_password = data.get('userPassword', '')
 
     # Checks user validity by querying db, verifying the hashed password, and establishing a session
-    user = User.query.filter_by(name=username).first()
+    user = User.query.filter(func.lower(User.name) == username.lower()).first()
 
     if user and bcrypt.checkpw(raw_password.encode('utf-8'), user.password.encode('utf-8')):
         session['userName'] = user.name

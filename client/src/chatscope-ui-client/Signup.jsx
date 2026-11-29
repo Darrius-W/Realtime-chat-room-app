@@ -40,9 +40,10 @@ export default function Signup({ onSignup, onSwitchToLogin }) {
       setIsSubmitting(true);
       const rawSvgCode = multiavatar(cleanName);
 
-      const response = await fetch("http://127.0.0.1:5000/newUser", {
+      const response = await fetch("http://localhost:5000/newUser", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
           userName: cleanName,
           userPassword: passwordInput
@@ -56,7 +57,6 @@ export default function Signup({ onSignup, onSwitchToLogin }) {
 
       await onSignup({
         name: cleanName,
-        password: passwordInput,
         avatar: `data:image/svg+xml;utf8,${encodeURIComponent(rawSvgCode)}`
       });
 
