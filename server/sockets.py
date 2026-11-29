@@ -4,7 +4,9 @@ import functools
 from flask import request, session
 from flask_socketio import join_room, leave_room, emit, rooms
 from redis.exceptions import RedisError
-from server.extensions import socketio, redis_client
+from server.extensions import socketio, redis_client, db
+from sqlalchemy.exc import SQLAlchemyError
+from server.models import Message
 
 logger = logging.getLogger(__name__)
 
@@ -13,6 +15,32 @@ PENDING_REQUEST_TTL = 604800
 
 # Safe TTL disconnect from room session for single member
 SID_TTL = 86400
+HISTORY_LIMIT = 50
+MAX_MESSAGE_LENGTH = 2000
+
+# Turns a Message row into the dict the frontend receives
+def serialize_message(m):
+    return {'id': m.id, 'sender': m.sender, 'message': m.body, 'sentAt': m.created_at.isoformat()}
+
+# Saves a message; returns its dict, or None if the database write failed
+def save_message(room, sender, body):
+    try:
+        msg = Message(room=room, sender=sender, body=body)
+        db.session.add(msg)
+        db.session.commit()
+        return serialize_message(msg)
+    except SQLAlchemyError:
+        db.session.rollback()
+        logger.exception("Could not save message in %s", room)
+        return None
+
+# Returns the most recent messages for a room, oldest first
+def fetch_history(room):
+    rows = db.session.scalars(
+        db.select(Message).where(Message.room == room)
+        .order_by(Message.id.desc()).limit(HISTORY_LIMIT)
+    ).all()
+    return [serialize_message(m) for m in reversed(rows)]
 
 # Creates a standardized private room ID by sorting and meshing both usernames alphabetically
 def make_private_id(a, b):
@@ -121,15 +149,11 @@ def build_sync(username):
 @redis_guard()
 def handle_message(data):
     room = data['room']
-    message = data['currMsg']
+    message = (data.get('currMsg') or '').strip()
     username = session_user()
 
-    payload = {
-        'room': room,
-        'message': message,
-        'sender': username,
-        'status': 'active'
-    }
+    if not message or len(message) > MAX_MESSAGE_LENGTH:
+        return
 
     if room.startswith('private_'):
         chat = get_private_chat(room)
@@ -141,13 +165,43 @@ def handle_message(data):
         if not allowed:
             emit('chat_error', {'message': 'This chat has not been accepted yet.'})
             return
-        notify_users(chat, 'received_message', payload)
-
     elif room.startswith('group_'):
         if room not in rooms():
             emit('chat_error', {'message': 'You are not in that group.'})
             return
+    else:
+        return
+
+    saved = save_message(room, username, message)
+    if saved is None:
+        emit('chat_error', {'message': 'Message could not be saved. Please try again.'})
+        return
+
+    payload = {**saved, 'room': room, 'status': 'active'}
+    if room.startswith('private_'):
+        notify_users(chat, 'received_message', payload)
+    else:
         socketio.emit('received_message', payload, room=room)
+
+
+@socketio.on('load_history')
+@redis_guard()
+def handle_load_history(data):
+    room = data.get('room') or ''
+    username = session_user()
+    chat = get_private_chat(room) if room.startswith('private_') else None
+    allowed = (
+        chat is not None
+        and chat['status'] == 'active'
+        and username.lower() in [u.lower() for u in chat['users']]
+    )
+    if not allowed:
+        return
+    try:
+        emit('chat_history', {'room': room, 'messages': fetch_history(room)})
+    except SQLAlchemyError:
+        logger.exception("Could not load history for %s", room)
+        emit('chat_error', {'message': 'Could not load message history.'})
 
 
 # ----------------------------------------------------- chat request handshake
@@ -224,11 +278,10 @@ def on_join(data):
     username = session_user()
     if not username:
         return
-    
     room = data['room']
     if not room.startswith('group_') and room != username.lower():
         return
-    
+
     sid = request.sid
     join_room(room)
 
@@ -246,6 +299,13 @@ def on_join(data):
 
     if room.startswith('group_'):
         redis_client.sadd(f"user_groups:{username.lower()}", room)
+
+        # Send the group's recent messages to the user who just joined
+        try:
+            emit('chat_history', {'room': room, 'messages': fetch_history(room)})
+        except SQLAlchemyError:
+            logger.exception("Could not load history for %s", room)
+
         socketio.emit('received_message', {
             'room': room,
             'message': f'{username} has entered the room.',

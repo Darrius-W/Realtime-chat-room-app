@@ -12,6 +12,14 @@ export const getOfflineAvatar = (name) => {
 export const getCurrentTimeStr = () =>
   new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+export const formatSentTime = (iso) => {
+  const d = new Date(iso);
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString()
+    ? time
+    : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${time}`;
+};
+
 // Combine users names to create room id for one-on-one chats
 export const makePrivateId = (a, b) =>
   `private_${[a.toLowerCase(), b.toLowerCase()].sort().join('_')}`;

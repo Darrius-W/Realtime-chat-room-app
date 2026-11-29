@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import io from 'socket.io-client';
-import { getCurrentTimeStr, systemMessage, makeConversation } from './conversationUtils';
+import { getCurrentTimeStr, systemMessage, makeConversation, formatSentTime } from './conversationUtils';
 
 // Backend path placeholder, telling frontend where it can access/place server related data
 export const socket = io("http://localhost:5000", { autoConnect: false, withCredentials: true });
@@ -29,7 +29,7 @@ export default function useChatSocket({
       );
     };
 
-    const onReceivedMessage = ({ room, message, sender }) => {
+    const onReceivedMessage = ({ room, message, sender, id, sentAt }) => {
       // Evaluates the message sender to mark the chat bubble and style it as outgoing or incoming chat
       const direction = sender.toLowerCase() === me ? "outgoing" : "incoming";
       setConversations((prev) => {
@@ -44,7 +44,10 @@ export default function useChatSocket({
           [room]: {
             ...conv,
             unread: isUnread ? conv.unread + 1 : conv.unread,
-            messages: [...conv.messages, { message, direction, sender, sentTime: getCurrentTimeStr() }]
+            messages: [...conv.messages, {
+              id, message, direction, sender,
+              sentTime: sentAt ? formatSentTime(sentAt) : getCurrentTimeStr()
+            }]
           }
         };
       });
@@ -195,6 +198,26 @@ export default function useChatSocket({
       });
     };
 
+    // Loads saved messages from the server when a chat is opened, skipping any
+    // that are already on screen so a reconnect doesn't duplicate them
+    const onHistory = ({ room, messages }) => {
+      setConversations((prev) => {
+        const conv = prev[room];
+        if (!conv) return prev;
+        const known = new Set(conv.messages.filter((m) => m.id).map((m) => m.id));
+        const past = messages
+          .filter((m) => !known.has(m.id))
+          .map((m) => ({
+            id: m.id,
+            message: m.message,
+            sender: m.sender,
+            direction: m.sender.toLowerCase() === me ? "outgoing" : "incoming",
+            sentTime: formatSentTime(m.sentAt)
+          }));
+        return { ...prev, [room]: { ...conv, messages: [...past, ...conv.messages] } };
+      });
+    };
+
     // Acts as a standard catch-all for errors that may occur during
     // the chatroom process, displaying a basic alert to the user
     const onError = ({ message }) => alert(message);
@@ -215,6 +238,7 @@ export default function useChatSocket({
     socket.on('chat_accepted', onAccepted);
     socket.on('chat_declined', onDeclined);
     socket.on('sync_chats', onSync);
+    socket.on('chat_history', onHistory);
     socket.on('chat_error', onError);
     socket.on('updateTyping', onTyping);
 
@@ -232,6 +256,7 @@ export default function useChatSocket({
       socket.off('chat_accepted', onAccepted);
       socket.off('chat_declined', onDeclined);
       socket.off('sync_chats', onSync);
+      socket.off('chat_history', onHistory);
       socket.off('chat_error', onError);
       socket.off('updateTyping', onTyping);
       socket.disconnect();

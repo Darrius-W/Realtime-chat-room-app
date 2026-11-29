@@ -16,6 +16,7 @@ export default function Chatroom({ currentUser, onSignOut }) {
   // Stores current active room id to avoid reloading errors when switching chats
   const activeIdRef = useRef(null);
   const joinedGroupsRef = useRef(new Set());
+  const historyRequestedRef = useRef(new Set());
 
   useEffect(() => {
     activeIdRef.current = activeId;
@@ -37,6 +38,15 @@ export default function Chatroom({ currentUser, onSignOut }) {
   });
 
   const activeChat = conversations[activeId];
+
+   // Ask the server for a private chat's saved messages the first time it's opened
+  useEffect(() => {
+    const conv = conversations[activeId];
+    if (!conv || conv.isNotes || conv.isGroup || conv.state !== "active") return;
+    if (historyRequestedRef.current.has(activeId)) return;
+    historyRequestedRef.current.add(activeId);
+    socket.emit('load_history', { room: activeId });
+  }, [activeId, conversations]);
 
   // ---------- handlers ----------
 
