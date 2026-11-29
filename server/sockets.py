@@ -1,8 +1,8 @@
 import json
 import logging
 import functools
-from flask import request
-from flask_socketio import join_room, leave_room, emit
+from flask import request, session
+from flask_socketio import join_room, leave_room, emit, rooms
 from redis.exceptions import RedisError
 from server.extensions import socketio, redis_client
 
@@ -122,7 +122,7 @@ def build_sync(username):
 def handle_message(data):
     room = data['room']
     message = data['currMsg']
-    username = data['userName']
+    username = session_user()
 
     payload = {
         'room': room,
@@ -144,6 +144,9 @@ def handle_message(data):
         notify_users(chat, 'received_message', payload)
 
     elif room.startswith('group_'):
+        if room not in rooms():
+            emit('chat_error', {'message': 'You are not in that group.'})
+            return
         socketio.emit('received_message', payload, room=room)
 
 
@@ -153,7 +156,7 @@ def handle_message(data):
 @socketio.on('chat_request')
 @redis_guard()
 def handle_chat_request(data):
-    sender = (data.get('from') or '').strip()
+    sender = session_user() or ''
     target = (data.get('to') or '').strip()
 
     if not sender or not target:
@@ -188,7 +191,7 @@ def handle_chat_request(data):
 @redis_guard()
 def handle_chat_response(data):
     room = data.get('room')
-    responder = (data.get('userName') or '').strip()
+    responder = session_user() or ''
     accept = bool(data.get('accept'))
 
     chat = get_private_chat(room)
@@ -218,8 +221,14 @@ def handle_chat_response(data):
 # tracking their session ID for disconnect cleanup, and syncing offline chats
 @socketio.on('join')
 def on_join(data):
-    username = data['userName']
+    username = session_user()
+    if not username:
+        return
+    
     room = data['room']
+    if not room.startswith('group_') and room != username.lower():
+        return
+    
     sid = request.sid
     join_room(room)
 
@@ -244,11 +253,21 @@ def on_join(data):
             'status': 'active'
         }, room=room)
 
+# The logged-in username from the signed session cookie (None if not logged in)
+def session_user():
+    return session.get('userName')
+
+# Refuse socket connections from browsers that haven't logged in
+@socketio.on('connect')
+def on_connect():
+    if not session_user():
+        return False
+
 # Handles room disconnections by removing the user from the socket channel,
 # cleaning up the member list, and alerting group chats that the user left
 @socketio.on('leave')
 def on_leave(data):
-    username = data['userName']
+    username = session_user()
     room = data['room']
     sid = request.sid
     leave_room(room)
@@ -299,7 +318,7 @@ def update_members(room):
 @redis_guard(notify=False)
 def handle_typing(data):
     room = data['room']
-    username = data['username']
+    username = session_user()
     is_typing = data['isTyping']
     payload = {'room': room, 'username': username, 'isTyping': is_typing}
 

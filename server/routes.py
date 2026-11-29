@@ -36,6 +36,7 @@ def add_user():
     new_user = User(name=username, password=hashed_password.decode('utf-8'))
     db.session.add(new_user)
     db.session.commit()
+    session.permanent = True 
     session['userName'] = new_user.name 
     return jsonify({'message': "User added successfully"}), 201
 
@@ -51,6 +52,7 @@ def login():
     user = User.query.filter(func.lower(User.name) == username.lower()).first()
 
     if user and bcrypt.checkpw(raw_password.encode('utf-8'), user.password.encode('utf-8')):
+        session.permanent = True 
         session['userName'] = user.name
         return jsonify({'message': "Logged in successfully"}), 200
 

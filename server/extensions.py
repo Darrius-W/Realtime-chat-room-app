@@ -16,7 +16,7 @@ db = SQLAlchemy()
 # - cors allows connection from any website for testing
 # - manage-session=false tell flask to handle sessions
 socketio = SocketIO(
-    cors_allowed_origins="*", 
+    cors_allowed_origins="http://localhost:3000", 
     manage_session=False, 
     async_mode='gevent',
     message_queue=REDIS_URL,

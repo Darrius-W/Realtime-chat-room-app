@@ -5,9 +5,6 @@ from dotenv import load_dotenv
 # Locate and read .env
 load_dotenv()
 
-from dotenv import find_dotenv
-print("ENV FILE:", find_dotenv())
-
 '''
 Configuration Class: Extracts sensitive data from system ennvironment. Used to isolate 
 system settings from logical operations 
@@ -30,4 +27,4 @@ class Config:
     SESSION_PERMANENT = False
     
     # Limits active session longevity
-    PERMANENT_SESSION_LIFETIME = timedelta(minutes=30)
+    PERMANENT_SESSION_LIFETIME = timedelta(days=7)

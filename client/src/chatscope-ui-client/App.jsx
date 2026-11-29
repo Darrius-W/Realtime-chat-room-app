@@ -11,6 +11,7 @@ export default function App() {
   const [authScreen, setAuthScreen] = useState("login");
 
   const handleSignOut = () => {
+    fetch("http://localhost:5000/Logout", { method: "POST", credentials: "include" });
     setCurrentUser(null);
     setAuthScreen("login");
   };

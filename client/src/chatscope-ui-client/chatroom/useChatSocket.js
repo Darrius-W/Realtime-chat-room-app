@@ -3,7 +3,7 @@ import io from 'socket.io-client';
 import { getCurrentTimeStr, systemMessage, makeConversation } from './conversationUtils';
 
 // Backend path placeholder, telling frontend where it can access/place server related data
-export const socket = io("http://localhost:5000", { autoConnect: false });
+export const socket = io("http://localhost:5000", { autoConnect: false, withCredentials: true });
 
 // Owns the live connection to the backend: registers every socket listener,
 // turns server events into chat state updates, and cleans up when the user leaves.
