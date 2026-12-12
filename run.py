@@ -2,18 +2,26 @@ import gevent.monkey
 # Force multitasking and asynchronous execution to prevent blocking on live WebSocket connections
 gevent.monkey.patch_all()
 
+# Make psycopg2 cooperate with gevent, so one slow query can't freeze every WebSocket
+from psycogreen.gevent import patch_psycopg
+patch_psycopg()
+
 from flask import Flask
 from flask_cors import CORS
 from server.config import Config
-from server.extensions import db, socketio
+from server.extensions import socketio
+from server.db import init_pool, init_schema
 
 def create_app():
     app = Flask(__name__, static_folder='static') # create main Flask server and tell it where to find frontend files
 
     app.config.from_object(Config) # feed environment variables and secret settings into server
 
+    # Open the Postgres connection pool and create any missing tables
+    init_pool(app.config["DATABASE_URL"])
+    init_schema()
+
     # Plug empty framework tools into this active server
-    db.init_app(app)
     socketio.init_app(app)
 
     # Tells backend to trust requests coming from local frontend
@@ -21,10 +29,6 @@ def create_app():
 
     from server.routes import auth_bp
     app.register_blueprint(auth_bp) # register URL endpoints like login/signup for use
-
-    # Identify models and build database tables
-    with app.app_context():
-        db.create_all()
 
     return app
 

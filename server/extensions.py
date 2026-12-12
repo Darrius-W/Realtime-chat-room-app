@@ -1,4 +1,3 @@
-from flask_sqlalchemy import SQLAlchemy
 from flask_socketio import SocketIO
 from flask_session import Session
 import redis
@@ -10,7 +9,6 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 redis_client = redis.from_url(REDIS_URL, decode_responses=True)
 
 # Create blank database manager to act as a placeholder for models and routes
-db = SQLAlchemy()
 
 # Create real-time communication manager
 # - cors allows connection from any website for testing

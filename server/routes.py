@@ -1,10 +1,8 @@
 from flask import Blueprint, request, jsonify, session, send_from_directory, current_app
-from sqlalchemy import func
 import bcrypt
-from server.extensions import db
-from server.models import User
+from server.db import fetch_one
 
-# Container that holds all the skeletons of my routes until activation time
+# Container that holds all the skeletons of routes until activation time
 auth_bp = Blueprint('auth', __name__)
 
 # Route serves the main webpage
@@ -16,13 +14,9 @@ def server_react_app():
 @auth_bp.route('/newUser', methods=['POST'])
 def add_user():
     # Pulls POST data from user signup form to create a new user using submitted data
-    data = request.get_json()
-    username = data.get('userName', '').strip()
-    raw_password = data.get('userPassword', '')
-
-    # Identifies if user data already exists to avoid data duplication by querying the database
-    if User.query.filter(func.lower(User.name) == username.lower()).first():
-        return jsonify({'message': "Error: Username Taken"}), 409
+    data = request.get_json(silent=True) or {}
+    username = str(data.get('userName') or '').strip()
+    raw_password = str(data.get('userPassword') or '')
 
     # Enforces authentication character minimums in the backend
     if len(username) < 6 or len(raw_password) < 6:
@@ -30,30 +24,43 @@ def add_user():
 
     # Never stores raw passwords; enforces security using a hashing algorithm to secure the password
     salt = bcrypt.gensalt()
-    hashed_password = bcrypt.hashpw(raw_password.encode('utf-8'), salt)
+    hashed_password = bcrypt.hashpw(raw_password.encode('utf-8'), salt).decode('utf-8')
 
-    # Creates new user object, stages, and stores new user in the database
-    new_user = User(name=username, password=hashed_password.decode('utf-8'))
-    db.session.add(new_user)
-    db.session.commit()
-    session.permanent = True 
-    session['userName'] = new_user.name 
+    # Try to add the user. If the name is already taken (in any upper or lowercase form),
+    # the database skips the insert and returns nothing.
+    new_user = fetch_one(
+        """
+        INSERT INTO users (name, password)
+        VALUES (%s, %s)
+        ON CONFLICT DO NOTHING
+        RETURNING id, name
+        """,
+        (username, hashed_password)
+    )
+    if new_user is None:
+        return jsonify({'message': "Error: Username Taken"}), 409
+
+    session.permanent = True
+    session['userName'] = new_user['name']
     return jsonify({'message': "User added successfully"}), 201
 
 # Route validates and authenticates an existing user by comparing user-submitted credentials to database values
 @auth_bp.route('/LoginUser', methods=['POST'])
 def login():
     # Pulls and cleans data from the user JSON request
-    data = request.get_json()
-    username = data.get('userName', '').strip()
-    raw_password = data.get('userPassword', '')
+    data = request.get_json(silent=True) or {}
+    username = str(data.get('userName') or '').strip()
+    raw_password = str(data.get('userPassword') or '')
 
-    # Checks user validity by querying db, verifying the hashed password, and establishing a session
-    user = User.query.filter(func.lower(User.name) == username.lower()).first()
+    # Looks the user up ignoring casing, verifies the hashed password, and establishes a session
+    user = fetch_one(
+        "SELECT name, password FROM users WHERE lower(name) = lower(%s)",
+        (username,)
+    )
 
-    if user and bcrypt.checkpw(raw_password.encode('utf-8'), user.password.encode('utf-8')):
-        session.permanent = True 
-        session['userName'] = user.name
+    if user and bcrypt.checkpw(raw_password.encode('utf-8'), user['password'].encode('utf-8')):
+        session.permanent = True
+        session['userName'] = user['name']
         return jsonify({'message': "Logged in successfully"}), 200
 
     return jsonify({'message': "Invalid credentials configuration."}), 401

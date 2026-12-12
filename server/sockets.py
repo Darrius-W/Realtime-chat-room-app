@@ -1,14 +1,11 @@
-import json
 import logging
 import functools
 from datetime import datetime, timedelta, timezone
 from flask import request, session
 from flask_socketio import join_room, leave_room, emit, rooms
 from redis.exceptions import RedisError
-from server.extensions import socketio, redis_client, db
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy import func, or_
-from server.models import Message, User, Chat, GroupMember
+from server.extensions import socketio, redis_client
+from server.db import DBError, fetch_one, fetch_all, execute
 
 logger = logging.getLogger(__name__)
 
@@ -20,29 +17,9 @@ SID_TTL = 86400
 HISTORY_LIMIT = 50
 MAX_MESSAGE_LENGTH = 2000
 
-# Turns a Message row into the dict the frontend receives
-def serialize_message(m):
-    return {'id': m.id, 'sender': m.sender, 'message': m.body, 'sentAt': m.created_at.isoformat()}
-
-# Saves a message; returns its dict, or None if the database write failed
-def save_message(room, sender, body):
-    try:
-        msg = Message(room=room, sender=sender, body=body)
-        db.session.add(msg)
-        db.session.commit()
-        return serialize_message(msg)
-    except SQLAlchemyError:
-        db.session.rollback()
-        logger.exception("Could not save message in %s", room)
-        return None
-
-# Returns the most recent messages for a room, oldest first
-def fetch_history(room):
-    rows = db.session.scalars(
-        db.select(Message).where(Message.room == room)
-        .order_by(Message.id.desc()).limit(HISTORY_LIMIT)
-    ).all()
-    return [serialize_message(m) for m in reversed(rows)]
+# The logged-in username from the signed session cookie (None if not logged in)
+def session_user():
+    return session.get('userName')
 
 # Creates a standardized private room ID by sorting and meshing both usernames alphabetically
 def make_private_id(a, b):
@@ -67,118 +44,172 @@ def is_personal_room(room):
     return not room.startswith(('private_', 'group_'))
 
 
-# ------------------------------------------------------- Redis storage helpers
+# ------------------------------------------------------------- storage helpers
 
 # Converts raw byte strings returned by redis into readable python strings
 def _text(value):
     return value.decode('utf-8') if isinstance(value, bytes) else value
 
-# Wraps a socket handler so a Redis outage is logged and reported to the user
-# instead of silently killing the event (the page would otherwise just do nothing)
+# Wraps a socket handler so a Redis or database outage is logged and reported to the
+# user instead of silently killing the event (the page would otherwise just do nothing)
 def redis_guard(notify=True):
     def decorator(handler):
         @functools.wraps(handler)
         def wrapper(data=None):
             try:
                 return handler(data)
-            except (RedisError, SQLAlchemyError) as exc:
-                if isinstance(exc, SQLAlchemyError):
-                    db.session.rollback()
+            except (RedisError, DBError):
                 logger.exception("Storage error in %s", handler.__name__)
                 if notify:
                     emit('chat_error', {'message': 'Server storage is unavailable. Please try again.'})
         return wrapper
     return decorator
 
-# Converts a Chat row into the dict the handlers already expect
-def _chat_to_dict(c):
-    return {'users': [c.user_a, c.user_b], 'requester': c.requester, 'status': c.status}
+
+# ---- messages
+
+# Formats a database row as the message object the frontend expects
+def serialize_message(row):
+    return {
+        'id': row['id'],
+        'sender': row['sender'],
+        'message': row['body'],
+        'sentAt': row['created_at'].isoformat()
+    }
+
+# Saves a message to the database and returns it, or None if saving failed
+def save_message(room, sender, body):
+    try:
+        row = fetch_one(
+            """
+            INSERT INTO messages (room, sender, body)
+            VALUES (%s, %s, %s)
+            RETURNING id, sender, body, created_at
+            """,
+            (room, sender, body)
+        )
+        return serialize_message(row)
+    except DBError:
+        logger.exception("Could not save message in %s", room)
+        return None
+
+# Returns the most recent messages for a room, oldest first
+def fetch_history(room):
+    rows = fetch_all(
+        """
+        SELECT id, sender, body, created_at
+        FROM messages
+        WHERE room = %s
+        ORDER BY id DESC
+        LIMIT %s
+        """,
+        (room, HISTORY_LIMIT)
+    )
+    return [serialize_message(r) for r in reversed(rows)]
+
+
+# ---- private chats
+
+# Converts a chats row into the dict the handlers already expect
+def _chat_to_dict(row):
+    return {'users': [row['user_a'], row['user_b']], 'requester': row['requester'], 'status': row['status']}
 
 # Pending requests older than the TTL count as expired
-def _is_expired(c):
+def _is_expired(row):
     age_limit = datetime.now(timezone.utc) - timedelta(seconds=PENDING_REQUEST_TTL)
-    return c.status == 'pending' and c.created_at < age_limit
+    return row['status'] == 'pending' and row['created_at'] < age_limit
 
-# Retrieves a private chat from Postgres (None if missing or an expired request)
+# Retrieves a private chat (None if missing or an expired request)
 def get_private_chat(room):
-    c = db.session.get(Chat, room)
-    if c is None:
+    row = fetch_one(
+        "SELECT room, user_a, user_b, requester, status, created_at FROM chats WHERE room = %s",
+        (room,)
+    )
+    if row is None:
         return None
-    if _is_expired(c):
-        db.session.delete(c)
-        db.session.commit()
+    if _is_expired(row):
+        execute("DELETE FROM chats WHERE room = %s", (room,))
         return None
-    return _chat_to_dict(c)
+    return _chat_to_dict(row)
 
-# Creates a chat, or updates the status of an existing one
+# Saves a chat, or updates its status if it already exists
 def save_private_chat(room, users, requester, status):
-    c = db.session.get(Chat, room)
-    if c is None:
-        db.session.add(Chat(room=room, user_a=users[0], user_b=users[1],
-                            requester=requester, status=status))
-    else:
-        c.status = status
-    db.session.commit()
+    execute(
+        """
+        INSERT INTO chats (room, user_a, user_b, requester, status)
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (room) DO UPDATE
+        SET status    = EXCLUDED.status,
+            requester = EXCLUDED.requester,
+            created_at = CASE WHEN EXCLUDED.status = 'pending'
+                              THEN now() ELSE chats.created_at END
+        """,
+        (room, users[0], users[1], requester, status)
+    )
 
 # Deletes a declined chat
 def delete_private_chat(room, users):
-    db.session.execute(db.delete(Chat).where(Chat.room == room))
-    db.session.commit()
+    execute("DELETE FROM chats WHERE room = %s", (room,))
 
 # Rebuilds a user's sidebar: incoming, outgoing and active chats plus groups
 def build_sync(username):
     me = username.lower()
     incoming, outgoing, active = [], [], []
 
-    rows = db.session.scalars(
-        db.select(Chat).where(
-            or_(func.lower(Chat.user_a) == me, func.lower(Chat.user_b) == me)
-        )
-    ).all()
+    rows = fetch_all(
+        """
+        SELECT room, user_a, user_b, requester, status, created_at
+        FROM chats
+        WHERE lower(user_a) = %s OR lower(user_b) = %s
+        """,
+        (me, me)
+    )
 
-    for c in rows:
-        if _is_expired(c):
+    for row in rows:
+        if _is_expired(row):
             continue
-        chat = _chat_to_dict(c)
+        chat = _chat_to_dict(row)
         partner = other_user(chat, me)
         if chat['status'] == 'active':
-            active.append({'room': c.room, 'partner': partner})
+            active.append({'room': row['room'], 'partner': partner})
         elif chat['requester'].lower() == me:
-            outgoing.append({'room': c.room, 'partner': partner})
+            outgoing.append({'room': row['room'], 'partner': partner})
         else:
-            incoming.append({'room': c.room, 'partner': partner})
+            incoming.append({'room': row['room'], 'partner': partner})
 
     groups = get_user_groups(me)
     return {'incoming': incoming, 'outgoing': outgoing, 'active': active, 'groups': groups}
 
+
+# ---- accounts and groups
+
 # Looks up a registered username case-insensitively; returns the stored name or None
 def find_registered_username(name):
-    return db.session.scalar(
-        db.select(User.name).where(func.lower(User.name) == name.lower())
-    )
+    row = fetch_one("SELECT name FROM users WHERE lower(name) = lower(%s)", (name,))
+    return row['name'] if row else None
 
 # Records that a user belongs to a group (does nothing if they already do)
 def add_group_member(room, username):
-    key = (room, username.lower())
-    if db.session.get(GroupMember, key) is None:
-        db.session.add(GroupMember(room=room, username=username.lower()))
-        db.session.commit()
+    execute(
+        "INSERT INTO group_members (room, username) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+        (room, username.lower())
+    )
 
 # Removes a user from a group
 def remove_group_member(room, username):
-    db.session.execute(
-        db.delete(GroupMember).where(
-            GroupMember.room == room,
-            GroupMember.username == username.lower()
-        )
+    execute(
+        "DELETE FROM group_members WHERE room = %s AND username = %s",
+        (room, username.lower())
     )
-    db.session.commit()
 
 # Lists the groups a user belongs to
 def get_user_groups(username):
-    return list(db.session.scalars(
-        db.select(GroupMember.room).where(GroupMember.username == username.lower())
-    ).all())
+    rows = fetch_all(
+        "SELECT room FROM group_members WHERE username = %s ORDER BY room",
+        (username.lower(),)
+    )
+    return [r['room'] for r in rows]
+
 
 # ---------------------------------------------------------------- messaging
 
@@ -223,6 +254,8 @@ def handle_message(data):
         socketio.emit('received_message', payload, room=room)
 
 
+# Sends a private chat's saved messages to the user who opened it, after checking
+# they are one of its two participants and the chat has been accepted
 @socketio.on('load_history')
 @redis_guard()
 def handle_load_history(data):
@@ -238,7 +271,7 @@ def handle_load_history(data):
         return
     try:
         emit('chat_history', {'room': room, 'messages': fetch_history(room)})
-    except SQLAlchemyError:
+    except DBError:
         logger.exception("Could not load history for %s", room)
         emit('chat_error', {'message': 'Could not load message history.'})
 
@@ -259,12 +292,8 @@ def handle_chat_request(data):
         emit('chat_error', {'message': "You can't start a chat with yourself."})
         return
 
-    try:
-        registered_name = find_registered_username(target)
-    except SQLAlchemyError:
-        logger.exception("User lookup failed for %s", target)
-        emit('chat_error', {'message': 'Could not look up that user. Please try again.'})
-        return
+    # Make sure the person exists, and use their stored spelling of the name
+    registered_name = find_registered_username(target)
     if registered_name is None:
         emit('chat_error', {'message': f'User "{target}" does not exist.'})
         return
@@ -354,7 +383,7 @@ def on_join(data):
         # Send the group's recent messages to the user who just joined
         try:
             emit('chat_history', {'room': room, 'messages': fetch_history(room)})
-        except SQLAlchemyError:
+        except DBError:
             logger.exception("Could not load history for %s", room)
 
         socketio.emit('received_message', {
@@ -363,10 +392,6 @@ def on_join(data):
             'sender': 'System',
             'status': 'active'
         }, room=room)
-
-# The logged-in username from the signed session cookie (None if not logged in)
-def session_user():
-    return session.get('userName')
 
 # Refuse socket connections from browsers that haven't logged in
 @socketio.on('connect')
@@ -425,7 +450,7 @@ def update_members(room):
     socketio.emit('updateMems', {'room': room, 'members': member_list}, room=room)
 
 # Broadcasts to the room when a user is typing a message
-# (notify=False: a dropped typing indicator isn't worth an error popup on every keystroke)
+# (notify=False: if this fails, don't show the user an error on every keystroke)
 @socketio.on('typing')
 @redis_guard(notify=False)
 def handle_typing(data):
