@@ -17,6 +17,9 @@ SID_TTL = 86400
 HISTORY_LIMIT = 50
 MAX_MESSAGE_LENGTH = 2000
 
+# A user counts as online until this many seconds pass without a heartbeat
+PRESENCE_TTL = 120
+
 # The logged-in username from the signed session cookie (None if not logged in)
 def session_user():
     return session.get('userName')
@@ -211,6 +214,65 @@ def get_user_groups(username):
     return [r['room'] for r in rows]
 
 
+# ------------------------------------------------------------------- presence
+
+# Redis set holding the socket ids a user has open (one per browser tab)
+def presence_key(username):
+    return f"presence:{username.lower()}"
+
+def is_online(username):
+    return bool(redis_client.exists(presence_key(username)))
+
+# Usernames of everyone this user has an accepted chat with
+def active_partners(username):
+    me = username.lower()
+    rows = fetch_all(
+        """
+        SELECT user_a, user_b FROM chats
+        WHERE status = 'active' AND (lower(user_a) = %s OR lower(user_b) = %s)
+        """,
+        (me, me)
+    )
+    return [r['user_b'] if r['user_a'].lower() == me else r['user_a'] for r in rows]
+
+# Tells everyone with an accepted chat with this user that they went online or offline
+def broadcast_presence(username, online):
+    for partner in active_partners(username):
+        socketio.emit('presence', {'statuses': {username.lower(): online}}, room=partner.lower())
+
+# Records an open tab. Contacts are only told if it's the user's first one.
+def mark_online(username, sid):
+    key = presence_key(username)
+    was_online = redis_client.exists(key)
+    redis_client.sadd(key, sid)
+    redis_client.expire(key, PRESENCE_TTL)
+    if not was_online:
+        broadcast_presence(username, True)
+
+# Removes a closed tab. Contacts are only told if it was the user's last one.
+def mark_offline(username, sid):
+    key = presence_key(username)
+    removed = redis_client.srem(key, sid)
+    if removed and not redis_client.exists(key):
+        broadcast_presence(username, False)
+
+# When a chat is accepted, each person learns whether the other is online right now
+def share_presence(chat):
+    a, b = chat['users']
+    socketio.emit('presence', {'statuses': {b.lower(): is_online(b)}}, room=a.lower())
+    socketio.emit('presence', {'statuses': {a.lower(): is_online(a)}}, room=b.lower())
+
+# No one is connected when the server starts, so any saved presence is out of date
+def clear_presence():
+    try:
+        for key in redis_client.scan_iter("presence:*"):
+            redis_client.delete(key)
+    except RedisError:
+        logger.exception("Could not clear old presence data")
+
+clear_presence()
+
+
 # ---------------------------------------------------------------- messaging
 
 # Acts as the main messaging checkpoint, verifying route and member validity,
@@ -312,6 +374,7 @@ def handle_chat_request(data):
             # They had already asked us, so asking back counts as accepting
             save_private_chat(room, chat['users'], chat['requester'], 'active')
             notify_users(chat, 'chat_accepted', chat_payload(room, chat))
+            share_presence(chat)
         return
 
     save_private_chat(room, [sender, target], sender, 'pending')
@@ -343,6 +406,7 @@ def handle_chat_response(data):
     if accept:
         save_private_chat(room, chat['users'], chat['requester'], 'active')
         notify_users(chat, 'chat_accepted', chat_payload(room, chat))
+        share_presence(chat)
     else:
         delete_private_chat(room, chat['users'])
         notify_users(chat, 'chat_declined', {'room': room, 'by': responder})
@@ -377,6 +441,10 @@ def on_join(data):
         # Send pending requests and accepted chats that happened while offline
         emit('sync_chats', build_sync(username))
 
+        # Mark this tab as online, then tell the user who of their contacts is online
+        mark_online(username, sid)
+        emit('presence', {'statuses': {p.lower(): is_online(p) for p in active_partners(username)}})
+
     if room.startswith('group_'):
         add_group_member(room, username)
 
@@ -392,6 +460,14 @@ def on_join(data):
             'sender': 'System',
             'status': 'active'
         }, room=room)
+
+# Sent by the browser every 30 seconds so the user stays marked as online
+@socketio.on('heartbeat')
+@redis_guard(notify=False)
+def handle_heartbeat(data=None):
+    username = session_user()
+    if username:
+        mark_online(username, request.sid)
 
 # Refuse socket connections from browsers that haven't logged in
 @socketio.on('connect')
@@ -428,6 +504,12 @@ def on_disconnect():
     sid = request.sid
     username = redis_client.get(f"sid_user:{sid}")
     joined_rooms = redis_client.smembers(f"sid_rooms:{sid}")
+
+    if username:
+        try:
+            mark_offline(_text(username), sid)
+        except (RedisError, DBError):
+            logger.exception("Could not update presence for %s", sid)
 
     if username and joined_rooms:
         for room in joined_rooms:

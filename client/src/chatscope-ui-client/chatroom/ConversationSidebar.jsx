@@ -6,6 +6,7 @@ import {
   Conversation,
   Avatar
 } from '@chatscope/chat-ui-kit-react';
+import { getPresenceStatus } from './conversationUtils';
 
 // Left-hand roster: the logged in user's profile, the chat search bar, the list of
 // chats, and the Add Chat / Join Group buttons
@@ -14,6 +15,7 @@ export default function ConversationSidebar({
   onSignOut,
   conversations,
   notesId,
+  onlineUsers,
   activeId,
   onSelectChat,
   onAddChat,
@@ -83,7 +85,7 @@ export default function ConversationSidebar({
               unreadCnt={conn.unread > 0 ? conn.unread : undefined}
               onClick={() => onSelectChat(conn.id)}
             >
-              <Avatar src={conn.avatar} name={conn.name} status={conn.state === "incoming" ? "away" : conn.status} />
+              <Avatar src={conn.avatar} name={conn.name} status={getPresenceStatus(conn, onlineUsers)} />
             </Conversation>
           );
         })}

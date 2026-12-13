@@ -5,9 +5,9 @@ import {
   MessageList,
   Message,
   MessageInput,
-  TypingIndicator,
-  InfoButton
+  TypingIndicator
 } from '@chatscope/chat-ui-kit-react';
+import { getPresenceStatus } from './conversationUtils';
 
 // Right-hand messaging panel: header, message bubbles (including the accept / decline
 // request bubble), and the text box once a chat is active
@@ -15,6 +15,7 @@ export default function ChatPane({
   activeChat,
   currentUser,
   isTyping,
+  onlineUsers,
   onBack,
   onRespond,
   onSend,
@@ -29,16 +30,18 @@ export default function ChatPane({
     );
   }
 
+  // Green dot and "Online" / "Offline" text for accepted one-on-one chats only
+  const presence = getPresenceStatus(activeChat, onlineUsers);
+  const headerInfo = presence
+    ? (presence === "available" ? "Online" : "Offline")
+    : activeChat.info;
+
   return (
     <ChatContainer>
       <ConversationHeader>
         <ConversationHeader.Back onClick={onBack} />
-        <Avatar src={activeChat.avatar} name={activeChat.name} />
-        <ConversationHeader.Content userName={activeChat.name} info={activeChat.info} />
-
-        <ConversationHeader.Actions>
-          <InfoButton />
-        </ConversationHeader.Actions>
+        <Avatar src={activeChat.avatar} name={activeChat.name} status={presence} />
+        <ConversationHeader.Content userName={activeChat.name} info={headerInfo} />
       </ConversationHeader>
 
       <MessageList typingIndicator={isTyping ? <TypingIndicator content={`${activeChat.name} is typing...`} /> : null}>

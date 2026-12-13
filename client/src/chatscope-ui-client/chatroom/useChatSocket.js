@@ -13,6 +13,7 @@ export default function useChatSocket({
   setActiveId,
   setMobileView,
   setIsTyping,
+  setOnlineUsers,
   activeIdRef,
   joinedGroupsRef
 }) {
@@ -229,6 +230,20 @@ export default function useChatSocket({
       }
     };
 
+    // Keeps track of which contacts are online, as reported by the server
+    const onPresence = ({ statuses }) => {
+      setOnlineUsers((prev) => ({ ...prev, ...statuses }));
+    };
+
+    // If our own connection drops we can't know who is online, so show everyone as
+    // offline until the server sends fresh statuses on reconnect
+    const onDisconnect = () => setOnlineUsers({});
+
+    // Tells the server every 30 seconds that this tab is still open
+    const heartbeat = setInterval(() => {
+      if (socket.connected) socket.emit('heartbeat');
+    }, 30000);
+
     // Maps incoming real-time backend socket events to their corresponding
     // frontend functions to ensure data synchronicity
     socket.on('connect', joinRooms);
@@ -241,6 +256,8 @@ export default function useChatSocket({
     socket.on('chat_history', onHistory);
     socket.on('chat_error', onError);
     socket.on('updateTyping', onTyping);
+    socket.on('presence', onPresence);
+    socket.on('disconnect', onDisconnect);
 
     // Switches on the live socket connection, allowing the frontend
     // to communicate with the backend in real time
@@ -249,6 +266,7 @@ export default function useChatSocket({
 
     // Network clean-up, cleanly closes all socket listeners to avoid any memory leaks
     return () => {
+      clearInterval(heartbeat);
       socket.off('connect', joinRooms);
       socket.off('received_message', onReceivedMessage);
       socket.off('chat_request_received', onRequestReceived);
@@ -259,7 +277,9 @@ export default function useChatSocket({
       socket.off('chat_history', onHistory);
       socket.off('chat_error', onError);
       socket.off('updateTyping', onTyping);
+      socket.off('presence', onPresence);
+      socket.off('disconnect', onDisconnect);
       socket.disconnect();
     };
-  }, [currentUser.name, setConversations, setActiveId, setMobileView, setIsTyping, activeIdRef, joinedGroupsRef]);
+  }, [currentUser.name, setConversations, setActiveId, setMobileView, setIsTyping, setOnlineUsers, activeIdRef, joinedGroupsRef]);
 }

@@ -12,6 +12,7 @@ export default function Chatroom({ currentUser, onSignOut }) {
   const [activeId, setActiveId] = useState(null);
   const [isTyping, setIsTyping] = useState(false);
   const [mobileView, setMobileView] = useState("sidebar");
+  const [onlineUsers, setOnlineUsers] = useState({});
 
   // Stores current active room id to avoid reloading errors when switching chats
   const activeIdRef = useRef(null);
@@ -33,6 +34,7 @@ export default function Chatroom({ currentUser, onSignOut }) {
     setActiveId,
     setMobileView,
     setIsTyping,
+    setOnlineUsers,
     activeIdRef,
     joinedGroupsRef
   });
@@ -180,6 +182,7 @@ export default function Chatroom({ currentUser, onSignOut }) {
           onSignOut={onSignOut}
           conversations={conversations}
           notesId={notesId}
+          onlineUsers={onlineUsers}
           activeId={activeId}
           onSelectChat={handleSelectChat}
           onAddChat={handleAddChat}
@@ -190,6 +193,7 @@ export default function Chatroom({ currentUser, onSignOut }) {
           activeChat={activeChat}
           currentUser={currentUser}
           isTyping={isTyping}
+          onlineUsers={onlineUsers}
           onBack={() => setMobileView("sidebar")}
           onRespond={handleRespond}
           onSend={handleSend}

@@ -65,6 +65,14 @@ def login():
 
     return jsonify({'message': "Invalid credentials configuration."}), 401
 
+# Tells the frontend who is logged in, based on the session cookie
+@auth_bp.route('/me', methods=['GET'])
+def me():
+    name = session.get('userName')
+    if not name:
+        return jsonify({"error": "Not logged in"}), 401
+    return jsonify({"userName": name}), 200
+
 # Logs out user by clearing the user session and removing existing user data from the session stack
 @auth_bp.route('/Logout', methods=['POST', 'GET'])
 def logout():

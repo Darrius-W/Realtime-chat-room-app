@@ -12,6 +12,7 @@ export const getOfflineAvatar = (name) => {
 export const getCurrentTimeStr = () =>
   new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
+// Formats a saved message's timestamp: just the time for today, date and time for older ones
 export const formatSentTime = (iso) => {
   const d = new Date(iso);
   const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -32,6 +33,13 @@ export const systemMessage = (text) => ({
   sentTime: getCurrentTimeStr()
 });
 
+// Status dot for a chat: green or grey for accepted one-on-one chats, no dot for
+// groups, notes and pending requests
+export const getPresenceStatus = (conv, onlineUsers) => {
+  if (conv.isGroup || conv.isNotes || conv.state !== "active") return undefined;
+  return onlineUsers[conv.name.toLowerCase()] ? "available" : "unavailable";
+};
+
 // Template for all newly created chatrooms, to simplify chatroom creation
 export const makeConversation = ({
   id, name, info = "Private Conversation", isGroup = false, isNotes = false,
@@ -40,7 +48,6 @@ export const makeConversation = ({
   id,
   name,
   avatar: avatar || getOfflineAvatar(name),
-  status: "available",
   info,
   unread,
   isGroup,
