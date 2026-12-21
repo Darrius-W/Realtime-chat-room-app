@@ -10,6 +10,12 @@ venv/
 instance/
 __pycache__/
 .history/
+flask_session/
+
+# Tests
+.pytest_cache/
+.coverage
+htmlcov/
 
 # Local databases
 *.db
@@ -19,6 +25,8 @@ __pycache__/
 node_modules/
 dist/
 dist-ssr/
+build/
+coverage/
 
 # Logs
 logs

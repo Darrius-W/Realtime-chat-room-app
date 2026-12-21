@@ -30,12 +30,13 @@ def create_app():
     from server.routes import auth_bp
     app.register_blueprint(auth_bp) # register URL endpoints like login/signup for use
 
+    # Load the socket event handlers, so the server listens for chat events however it is started
+    from server import sockets  # noqa: F401
+
     return app
 
 # Triggers application build and start live chat server on port 5000
 app = create_app()
 
 if __name__ == '__main__':
-    import server.sockets
-
     socketio.run(app, host="127.0.0.1", port=5000)

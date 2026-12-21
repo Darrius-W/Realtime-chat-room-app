@@ -6,6 +6,7 @@ from flask_socketio import join_room, leave_room, emit, rooms
 from redis.exceptions import RedisError
 from server.extensions import socketio, redis_client
 from server.db import DBError, fetch_one, fetch_all, execute
+from server.ratelimit import hit
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,10 @@ MAX_MESSAGE_LENGTH = 2000
 
 # A user counts as online until this many seconds pass without a heartbeat
 PRESENCE_TTL = 120
+
+# Rate limits: this many events within this many seconds, per user
+MESSAGE_LIMIT, MESSAGE_WINDOW = 10, 5
+CHAT_REQUEST_LIMIT, CHAT_REQUEST_WINDOW = 10, 60
 
 # The logged-in username from the signed session cookie (None if not logged in)
 def session_user():
@@ -287,6 +292,11 @@ def handle_message(data):
     if not message or len(message) > MAX_MESSAGE_LENGTH:
         return
 
+    allowed, _ = hit(f"rl:msg:{username.lower()}", MESSAGE_LIMIT, MESSAGE_WINDOW)
+    if not allowed:
+        emit('chat_error', {'message': 'You are sending messages too fast. Please wait a moment.'})
+        return
+
     if room.startswith('private_'):
         chat = get_private_chat(room)
         allowed = (
@@ -352,6 +362,11 @@ def handle_chat_request(data):
         return
     if sender.lower() == target.lower():
         emit('chat_error', {'message': "You can't start a chat with yourself."})
+        return
+
+    allowed, _ = hit(f"rl:chat_request:{sender.lower()}", CHAT_REQUEST_LIMIT, CHAT_REQUEST_WINDOW)
+    if not allowed:
+        emit('chat_error', {'message': 'You are sending too many chat requests. Please wait a minute.'})
         return
 
     # Make sure the person exists, and use their stored spelling of the name
@@ -430,7 +445,7 @@ def on_join(data):
     join_room(room)
 
     # Track this socket connection's username and joined rooms for automatic disconnect cleanup
-    redis_client.setex(f"sid_user:{sid}", SID_TTL, username)
+    redis_client.set(f"sid_user:{sid}", username, ex=SID_TTL)
     redis_client.sadd(f"sid_rooms:{sid}", room)
     redis_client.expire(f"sid_rooms:{sid}", SID_TTL)
 
