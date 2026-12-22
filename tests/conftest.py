@@ -2,17 +2,15 @@ import os
 import re
 from urllib.parse import urlparse, unquote
 
-# Same patching run.py does, done first so nothing imports psycopg2 or sockets too early
+# same patching as run.py, done first
 import gevent.monkey
 gevent.monkey.patch_all()
 
+import bcrypt
 import psycopg2
 import pytest
 
-# ---------------------------------------------------------------------------
-# Test settings. These must be set before the app is imported.
-# The test database and Redis database are separate from your real ones.
-# ---------------------------------------------------------------------------
+# test settings, set before the app is imported (separate db and redis from the real ones)
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+psycopg2://chatuser:chatpass@127.0.0.1:5432/chatapp_test"
 )
@@ -21,7 +19,7 @@ TEST_REDIS_URL = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/1")
 _db = urlparse(TEST_DATABASE_URL.replace("+psycopg2", "", 1))
 DB_NAME = _db.path.lstrip("/")
 
-# Safety checks: the tests empty every table and flush Redis, so never point them at real data
+# tests wipe the tables and flush redis, so refuse to run on real data
 if not re.fullmatch(r"[A-Za-z0-9_]+_test", DB_NAME):
     pytest.exit(f"Refusing to run: the test database name must end in _test (got {DB_NAME!r}).", returncode=2)
 if urlparse(TEST_REDIS_URL).path.lstrip("/") in ("", "0"):
@@ -29,11 +27,11 @@ if urlparse(TEST_REDIS_URL).path.lstrip("/") in ("", "0"):
 
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ["REDIS_URL"] = TEST_REDIS_URL
-os.environ["SOCKETIO_MESSAGE_QUEUE"] = ""      # deliver socket events in-process
+os.environ["SOCKETIO_MESSAGE_QUEUE"] = ""      # keep socket events in-process
 os.environ["SECRET_KEY"] = "test-secret-key"
 
 
-# Creates the test database the first time the tests run
+# creates the test database on the first run
 def _ensure_test_database():
     admin = psycopg2.connect(
         host=_db.hostname, port=_db.port or 5432, user=unquote(_db.username or ""),
@@ -50,21 +48,29 @@ def _ensure_test_database():
 
 _ensure_test_database()
 
-from run import app                                  # noqa: E402
-from server.extensions import socketio, redis_client        # noqa: E402
-from server.db import execute, init_schema                  # noqa: E402
+from run import app                                  
+from server.extensions import socketio, redis_client        
+from server.db import execute, run_migrations               
 
 PASSWORD = "secret123"
 
 
-# Rebuilds the tables from schema.sql once per run, so the tests always see the current schema
+@pytest.fixture(scope="session", autouse=True)
+def fast_bcrypt():
+    real_gensalt = bcrypt.gensalt
+    bcrypt.gensalt = lambda rounds=4, prefix=b"2b": real_gensalt(rounds=rounds, prefix=prefix)
+    yield
+    bcrypt.gensalt = real_gensalt
+
+
+# rebuild the schema from the migration files once per run
 @pytest.fixture(scope="session", autouse=True)
 def fresh_schema():
-    execute("DROP TABLE IF EXISTS users, messages, chats, group_members CASCADE")
-    init_schema()
+    execute("DROP TABLE IF EXISTS users, messages, chats, group_members, schema_migrations CASCADE")
+    run_migrations()
 
 
-# Empties every table and Redis before each test, so tests never affect each other
+# empty the tables and redis before each test
 @pytest.fixture(autouse=True)
 def clean_state():
     execute("TRUNCATE users, messages, chats, group_members RESTART IDENTITY")
@@ -72,7 +78,7 @@ def clean_state():
     yield
 
 
-# Creates an account and returns a Flask test client that is logged in as that user
+# makes an account and returns a test client logged in as them
 @pytest.fixture
 def register():
     def _register(name, password=PASSWORD):
@@ -87,7 +93,7 @@ def private_room(a, b):
     return "private_" + "_".join(sorted([a.lower(), b.lower()]))
 
 
-# One browser tab: a logged-in socket connection that remembers what the server sent it
+# one browser tab: a socket connection that remembers what the server sent
 class Chatter:
     def __init__(self, name, http, sio, registry):
         self.name, self.http, self.sio, self._registry = name, http, sio, registry
@@ -97,23 +103,23 @@ class Chatter:
     def send(self, event, data=None):
         self.sio.emit(event, *([] if data is None else [data]))
 
-    # Joins this user's own personal room, which is how they receive chat requests
+    # join your own room
     def join_personal(self):
         self.send("join", {"room": self.name.lower()})
 
-    # Returns (and removes) the payloads of every `event` received so far
+    # returns and removes everything received for this event
     def got(self, event):
         self._inbox.extend(self.sio.get_received())
         hits = [m["args"][0] for m in self._inbox if m["name"] == event]
         self._inbox = [m for m in self._inbox if m["name"] != event]
         return hits
 
-    # Throws away everything received so far
+    # forget everything received so far
     def drain(self):
         self.sio.get_received()
         self._inbox = []
 
-    # Opens another tab for the same logged-in user
+    # another tab for the same user
     def new_tab(self, join=True):
         tab = Chatter(self.name, self.http, socketio.test_client(app, flask_test_client=self.http), self._registry)
         if join:
@@ -126,7 +132,7 @@ class Chatter:
             self.sio.disconnect()
 
 
-# Makes a logged-in user with an open socket (and optionally in their personal room)
+# logged-in user with an open socket
 @pytest.fixture
 def chatter(register):
     registry = []
@@ -144,7 +150,7 @@ def chatter(register):
         person.close()
 
 
-# Makes two users accept a private chat, and returns the room name
+# two users start a chat and accept it, returns the room name
 @pytest.fixture
 def befriend():
     def _befriend(a, b):

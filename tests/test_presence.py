@@ -1,3 +1,4 @@
+# A user is online while presence:<name> exists in Redis (one entry per open tab)
 from server import sockets
 from server.extensions import redis_client
 
@@ -27,7 +28,7 @@ def test_second_tab_is_silent_and_user_goes_offline_with_the_last_tab(chatter, b
     second_tab = bob.new_tab()
     assert alice.got("presence") == []
     second_tab.close()
-    assert alice.got("presence") == []                 # Bob still has one tab open
+    assert alice.got("presence") == []                 
     bob.close()
     assert alice.got("presence") == [{"statuses": {"bobby1": False}}]
     assert not redis_client.exists("presence:bobby1")
@@ -36,7 +37,7 @@ def test_second_tab_is_silent_and_user_goes_offline_with_the_last_tab(chatter, b
 def test_people_without_an_accepted_chat_are_not_told(chatter):
     alice = chatter("Alice1")
     carol = chatter("Carol1", join=False)
-    alice.send("chat_request", {"to": "Carol1"})       # still pending
+    alice.send("chat_request", {"to": "Carol1"})     
     alice.drain()
     carol.join_personal()
     assert alice.got("presence") == []
@@ -45,7 +46,7 @@ def test_people_without_an_accepted_chat_are_not_told(chatter):
 
 def test_accepting_shares_who_is_online_right_now(chatter):
     alice = chatter("Alice1")
-    bob = chatter("Bobby1", join=False)                # connected, but not in his room yet
+    bob = chatter("Bobby1", join=False)           
     alice.send("chat_request", {"to": "Bobby1"})
     alice.drain()
     bob.send("chat_response", {"room": "private_alice1_bobby1", "accept": True})
@@ -63,7 +64,7 @@ def test_asking_back_also_shares_presence(chatter):
 def test_heartbeat_brings_a_timed_out_user_back_online(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
-    redis_client.delete("presence:bobby1")             # what happens when the timer runs out
+    redis_client.delete("presence:bobby1")             
     bob.send("heartbeat")
     assert alice.got("presence") == [{"statuses": {"bobby1": True}}]
     assert redis_client.exists("presence:bobby1")
@@ -97,5 +98,5 @@ def test_disconnect_still_works_if_the_database_is_down(chatter, befriend, monke
         raise sockets.DBError("database down")
 
     monkeypatch.setattr(sockets, "active_partners", boom)
-    bob.close()                                         # must not raise
+    bob.close()                                         
     assert not redis_client.exists("presence:bobby1")

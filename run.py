@@ -10,16 +10,16 @@ from flask import Flask
 from flask_cors import CORS
 from server.config import Config
 from server.extensions import socketio
-from server.db import init_pool, init_schema
+from server.db import init_pool, run_migrations
 
 def create_app():
     app = Flask(__name__, static_folder='static') # create main Flask server and tell it where to find frontend files
 
     app.config.from_object(Config) # feed environment variables and secret settings into server
 
-    # Open the Postgres connection pool and create any missing tables
+    # Open the Postgres connection pool and apply any database changes it hasn't had yet
     init_pool(app.config["DATABASE_URL"])
-    init_schema()
+    run_migrations()
 
     # Plug empty framework tools into this active server
     socketio.init_app(app)

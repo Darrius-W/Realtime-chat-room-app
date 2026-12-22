@@ -105,7 +105,7 @@ def test_joining_syncs_pending_and_active_chats(chatter, befriend):
 
 def test_users_can_only_join_their_own_personal_room(chatter):
     alice, bob, carol = chatter("Alice1"), chatter("Bobby1"), chatter("Carol1")
-    bob.send("join", {"room": "alice1"})                 # trying to listen in on Alice
+    bob.send("join", {"room": "alice1"})                 # Bob tries to listen in on Alice
     carol.send("chat_request", {"to": "Alice1"})
     assert alice.got("chat_request_received")
     assert bob.got("chat_request_received") == []

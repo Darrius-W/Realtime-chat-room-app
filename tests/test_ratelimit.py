@@ -1,3 +1,4 @@
+# Rate limit tests: the counter itself, then where it is used (messages, chat requests, login, signup)
 from redis.exceptions import RedisError
 
 from server import ratelimit, routes, sockets
@@ -18,7 +19,7 @@ def boom(*args, **kwargs):
     raise RedisError("redis down")
 
 
-# ------------------------------------------------------------- the counter
+# ---- the counter ----
 def test_hit_allows_up_to_the_limit_then_blocks():
     results = [ratelimit.hit("rl:t", 3, 60)[0] for _ in range(5)]
     assert results == [True, True, True, False, False]
@@ -26,7 +27,7 @@ def test_hit_allows_up_to_the_limit_then_blocks():
 
 
 def test_a_counter_missing_its_timer_gets_one():
-    redis_client.set("rl:t", 5)                         # left behind with no expiry
+    redis_client.set("rl:t", 5)
     ratelimit.hit("rl:t", 3, 60)
     assert 0 < redis_client.ttl("rl:t") <= 60
 
@@ -34,7 +35,7 @@ def test_a_counter_missing_its_timer_gets_one():
 def test_the_count_starts_over_when_the_window_ends():
     for _ in range(4):
         ratelimit.hit("rl:t", 3, 60)
-    redis_client.delete("rl:t")                         # what Redis does when the timer runs out
+    redis_client.delete("rl:t")                         
     assert ratelimit.hit("rl:t", 3, 60)[0] is True
 
 
@@ -45,7 +46,7 @@ def test_redis_down_lets_people_through(monkeypatch):
     assert ratelimit.is_blocked("rl:t", 1) is False
 
 
-# ---------------------------------------------------------------- sockets
+# ---- sockets ----
 def test_message_flood_is_blocked_per_user(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
@@ -55,7 +56,7 @@ def test_message_flood_is_blocked_per_user(chatter, befriend):
     alice.send("message", {"room": ROOM, "currMsg": "one too many"})
     assert "too fast" in alice.got("chat_error")[0]["message"]
     assert fetch_one("SELECT count(*) AS n FROM messages")["n"] == sockets.MESSAGE_LIMIT
-    bob.send("message", {"room": ROOM, "currMsg": "my turn"})       # Bob has his own limit
+    bob.send("message", {"room": ROOM, "currMsg": "my turn"})       
     assert bob.got("chat_error") == []
 
 
@@ -87,13 +88,13 @@ def test_chat_request_spam_is_blocked(chatter):
     assert "too many chat requests" in alice.got("chat_error")[0]["message"]
 
 
-# ------------------------------------------------------------------ login
+# ---- login and signup ----
 def test_five_wrong_passwords_lock_the_username(register):
     register("Alice1")
     client = app.test_client()
     for _ in range(routes.LOGIN_FAIL_LIMIT):
         assert login("Alice1", "wrongpass", client).status_code == 401
-    response = login("Alice1", PASSWORD, client)         # even the right password is refused
+    response = login("Alice1", PASSWORD, client)
     assert response.status_code == 429
     assert int(response.headers["Retry-After"]) > 0
     assert "failed attempts" in response.get_json()["message"]

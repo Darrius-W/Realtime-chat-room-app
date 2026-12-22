@@ -8,7 +8,7 @@ def test_signup_stores_a_hash_and_logs_the_user_in(register):
     client = register("Alice1")
     row = fetch_one("SELECT password FROM users WHERE name = %s", ("Alice1",))
     assert row["password"] != PASSWORD
-    assert row["password"].startswith("$2")          # bcrypt hashes start with $2
+    assert row["password"].startswith("$2")          # bcrypt hashes begin with "$2"
     assert client.get("/me").get_json() == {"userName": "Alice1"}
 
 

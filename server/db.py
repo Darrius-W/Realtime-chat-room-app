@@ -1,37 +1,91 @@
+import hashlib
+import logging
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from psycopg2 import Error as DBError
 from psycopg2.extras import RealDictCursor      # rows come back as dicts: row['name']
 from psycopg2.pool import ThreadedConnectionPool
 
-__all__ = ['DBError', 'init_pool', 'init_schema', 'transaction', 'fetch_one', 'fetch_all', 'execute']
+__all__ = ['DBError', 'init_pool', 'run_migrations', 'transaction', 'fetch_one', 'fetch_all', 'execute']
+
+logger = logging.getLogger(__name__)
 
 _pool = None
 
+MIGRATIONS_DIR = Path(__file__).parent / "migrations"
+MIGRATION_NAME = re.compile(r"^\d{3}_[a-z0-9_]+\.sql$")
+MIGRATION_LOCK_ID = 727001      # any fixed number, every server uses the same one
 
-# psycopg2 doesn't understand the "+psycopg2" part of the URL in .env, so remove it
+
+# psycopg2 doesn't understand "+psycopg2" in the url, so take it out
 def _dsn(url):
     if not url:
         raise RuntimeError("DATABASE_URL is not set. Add it to server/.env")
     return url.replace("postgresql+psycopg2://", "postgresql://", 1)
 
 
-# Opens a few database connections once at startup and reuses them for every query
+# opens the connection pool once at startup
 def init_pool(url, minconn=1, maxconn=10):
     global _pool
     if _pool is None:
         _pool = ThreadedConnectionPool(minconn, maxconn, _dsn(url))
 
 
-# Creates any missing tables from schema.sql (existing tables and data are left alone)
-def init_schema():
-    sql = (Path(__file__).parent / "schema.sql").read_text()
+# Runs the .sql files in server/migrations/ that this database hasn't had yet, in order,
+# and returns their names. Everything from one startup is saved together or not at all.
+# Files can't use CREATE INDEX CONCURRENTLY because they run in a transaction.
+def run_migrations(directory=None):
+    files = sorted(Path(directory or MIGRATIONS_DIR).glob("*.sql"))
+    for path in files:
+        if not MIGRATION_NAME.match(path.name):
+            raise RuntimeError(f"Bad migration file name '{path.name}'. Use a name like 002_add_something.sql")
+
+    ran = []
     with transaction() as cur:
-        cur.execute(sql)
+        # one server at a time, the others wait here
+        cur.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_ID,))
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                name       TEXT PRIMARY KEY,
+                checksum   TEXT NOT NULL,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+        cur.execute("SELECT name, checksum FROM schema_migrations")
+        done = {row["name"]: row["checksum"] for row in cur.fetchall()}
+
+        missing = sorted(set(done) - {path.name for path in files})
+        if missing:
+            raise RuntimeError(f"Migration file(s) already applied but now missing: {', '.join(missing)}")
+
+        for path in files:
+            # normalize the BOM and line endings so the checksum matches on Windows and Linux
+            sql = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+            checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+
+            if path.name in done:
+                if done[path.name] != checksum:
+                    raise RuntimeError(
+                        f"Migration {path.name} was edited after it was applied. "
+                        "Undo the edit and put the change in a new migration file."
+                    )
+                continue
+
+            cur.execute(sql)
+            cur.execute(
+                "INSERT INTO schema_migrations (name, checksum) VALUES (%s, %s)",
+                (path.name, checksum)
+            )
+            ran.append(path.name)
+            logger.info("Applied migration %s", path.name)
+
+    return ran
 
 
-# Borrows a connection for one `with` block: saves the changes if it finishes cleanly,
-# undoes them if an error is raised, and always returns the connection to the pool
+# one transaction: saved if the block finishes, undone if it raises
 @contextmanager
 def transaction():
     conn = _pool.getconn()
@@ -46,23 +100,23 @@ def transaction():
         _pool.putconn(conn)
 
 
-# Pass values through `params` (the %s marks), never f-strings, so user input can't run as SQL
+# Pass values through params (%s), never f-strings, so user input can't run as SQL
 
-# The first matching row as a dict, or None
+# first matching row as a dict, or None
 def fetch_one(sql, params=()):
     with transaction() as cur:
         cur.execute(sql, params)
         return cur.fetchone()
 
 
-# Every matching row, as a list of dicts
+# all matching rows as a list of dicts
 def fetch_all(sql, params=()):
     with transaction() as cur:
         cur.execute(sql, params)
         return cur.fetchall()
 
 
-# For INSERT, UPDATE and DELETE; returns how many rows changed
+# INSERT, UPDATE or DELETE, returns how many rows changed
 def execute(sql, params=()):
     with transaction() as cur:
         cur.execute(sql, params)

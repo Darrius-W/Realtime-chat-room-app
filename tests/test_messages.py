@@ -1,9 +1,11 @@
+# Private chats need an accepted request. Rooms starting with group_ are open to anyone who joins.
 from server import sockets
 from server.db import execute, fetch_all, fetch_one
 
 ROOM = "private_alice1_bobby1"
 
 
+# ---- private ----
 def test_message_is_saved_and_delivered_to_both(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
@@ -51,6 +53,7 @@ def test_unknown_rooms_are_ignored(chatter):
     assert fetch_one("SELECT count(*) AS n FROM messages")["n"] == 0
 
 
+# ---- history ----
 def test_history_is_the_latest_50_oldest_first(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
@@ -80,7 +83,7 @@ def test_no_history_for_a_pending_chat(chatter):
     assert alice.got("chat_history") == []
 
 
-# ------------------------------------------------------------------ groups
+# ---- groups ----
 def test_group_messages_reach_members_only(chatter):
     alice, bob, carol = chatter("Alice1"), chatter("Bobby1"), chatter("Carol1")
     alice.send("join", {"room": "group_fun"})
