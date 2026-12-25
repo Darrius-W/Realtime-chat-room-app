@@ -17,14 +17,17 @@ def folder(tmp_path):
     run_migrations()
 
 
+# creates a migration file in the temp folder
 def write(folder, name, sql):
     (folder / name).write_text(sql, encoding="utf-8")
 
 
+# to_regclass gives NULL when the table doesn't exist
 def table_exists(name):
     return fetch_one("SELECT to_regclass(%s) AS found", (name,))["found"] is not None
 
 
+# names of the migrations recorded as applied
 def checklist():
     return [row["name"] for row in fetch_all("SELECT name FROM schema_migrations ORDER BY name")]
 
@@ -32,7 +35,7 @@ def checklist():
 # ---- normal behavior ----
 def test_new_files_run_in_order_and_are_recorded(folder):
     write(folder, "001_make_a.sql", "CREATE TABLE scratch_a (id int);")
-    write(folder, "002_add_note.sql", "ALTER TABLE scratch_a ADD COLUMN note text;")
+    write(folder, "002_add_note.sql", "ALTER TABLE scratch_a ADD COLUMN note text;")   # needs 001 to run first
     assert run_migrations(folder) == ["001_make_a.sql", "002_add_note.sql"]
     assert checklist() == ["001_make_a.sql", "002_add_note.sql"]
     row = fetch_one("SELECT checksum FROM schema_migrations WHERE name = '001_make_a.sql'")
@@ -67,11 +70,13 @@ def test_existing_data_survives_a_new_step(folder):
 def test_editing_an_applied_file_is_refused(folder):
     write(folder, "001_make_a.sql", "CREATE TABLE scratch_a (id int);")
     run_migrations(folder)
+    # change a file after it was applied
     write(folder, "001_make_a.sql", "CREATE TABLE scratch_a (id int, sneaky text);")
     write(folder, "002_make_b.sql", "CREATE TABLE scratch_b (id int);")
     with pytest.raises(RuntimeError, match="edited after it was applied"):
         run_migrations(folder)
-    assert not table_exists("scratch_b")          
+    # nothing new was applied, not even 002
+    assert not table_exists("scratch_b")
     assert checklist() == ["001_make_a.sql"]
 
 
@@ -80,9 +85,11 @@ def test_a_broken_step_undoes_everything_from_that_start(folder):
     write(folder, "002_broken.sql", "CREATE TABLE scratch_b (id int); SELECT FROM WHERE nonsense;")
     with pytest.raises(DBError):
         run_migrations(folder)
+    # the whole run is undone, even the good file
     assert not table_exists("scratch_a") and not table_exists("scratch_b")
     assert not table_exists("schema_migrations")
-    write(folder, "002_broken.sql", "CREATE TABLE scratch_b (id int);")   
+    # fix the file and try again
+    write(folder, "002_broken.sql", "CREATE TABLE scratch_b (id int);")
     assert run_migrations(folder) == ["001_make_a.sql", "002_broken.sql"]
 
 
@@ -107,6 +114,7 @@ def test_windows_line_endings_and_a_bom_do_not_count_as_an_edit(folder):
     write(folder, "001_make_a.sql", sql)
     run_migrations(folder)
 
+    # same file as another machine might check it out: BOM and Windows line endings
     (folder / "001_make_a.sql").write_bytes(b"\xef\xbb\xbf" + sql.replace("\n", "\r\n").encode("utf-8"))
     assert run_migrations(folder) == []
 
@@ -119,7 +127,7 @@ def test_a_server_waits_while_another_is_running_migrations(folder):
     def start():
         try:
             results.append(run_migrations(folder))
-        except Exception as error:               
+        except Exception as error:
             errors.append(error)
 
     with transaction() as cur:
@@ -143,7 +151,7 @@ def test_two_servers_starting_together_run_a_step_once(folder):
     def start():
         try:
             results.append(run_migrations(folder))
-        except Exception as error:                 
+        except Exception as error:
             errors.append(error)
 
     threads = [threading.Thread(target=start) for _ in range(2)]
@@ -158,8 +166,9 @@ def test_two_servers_starting_together_run_a_step_once(folder):
 
 # ---- the real migrations ----
 def test_an_existing_database_with_no_checklist_is_adopted_without_losing_data(folder):
-    run_migrations()                                   
-    execute("DROP TABLE schema_migrations")            
+    # like a database from before migrations existed: tables there, no checklist
+    run_migrations()
+    execute("DROP TABLE schema_migrations")
     execute("INSERT INTO users (name, password) VALUES ('Legacy1', 'x')")
     assert run_migrations() == ["001_init.sql"]
     assert fetch_one("SELECT name FROM users")["name"] == "Legacy1"
@@ -184,5 +193,6 @@ def test_real_migrations_build_the_expected_schema():
     assert "now()" in default("messages", "created_at")
     assert "now()" in default("chats", "created_at")
     assert "pending" in default("chats", "status")
+    # status can only be 'pending' or 'active'
     with pytest.raises(DBError):
         execute("INSERT INTO chats (room, user_a, user_b, requester, status) VALUES ('r', 'a', 'b', 'a', 'weird')")

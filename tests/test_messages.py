@@ -9,7 +9,7 @@ ROOM = "private_alice1_bobby1"
 def test_message_is_saved_and_delivered_to_both(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
-    alice.send("message", {"room": ROOM, "currMsg": "  hello there  "})
+    alice.send("message", {"room": ROOM, "currMsg": "  hello there  "})   # extra spaces get trimmed
     for person in (alice, bob):
         (msg,) = person.got("received_message")
         assert msg["message"] == "hello there"
@@ -40,8 +40,8 @@ def test_outsiders_cannot_message_a_private_chat(chatter, befriend):
 def test_empty_and_oversized_messages_are_ignored(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
-    alice.send("message", {"room": ROOM, "currMsg": "    "})
-    alice.send("message", {"room": ROOM, "currMsg": "x" * (sockets.MAX_MESSAGE_LENGTH + 1)})
+    alice.send("message", {"room": ROOM, "currMsg": "    "})   # blank
+    alice.send("message", {"room": ROOM, "currMsg": "x" * (sockets.MAX_MESSAGE_LENGTH + 1)})   # over the length limit
     assert alice.got("received_message") == [] and alice.got("chat_error") == []
     assert fetch_one("SELECT count(*) AS n FROM messages")["n"] == 0
 
@@ -57,6 +57,7 @@ def test_unknown_rooms_are_ignored(chatter):
 def test_history_is_the_latest_50_oldest_first(chatter, befriend):
     alice, bob = chatter("Alice1"), chatter("Bobby1")
     befriend(alice, bob)
+    # add 60 messages straight to the database
     execute(
         "INSERT INTO messages (room, sender, body) SELECT %s, 'Alice1', 'm' || g FROM generate_series(1, 60) g",
         (ROOM,),
@@ -64,6 +65,7 @@ def test_history_is_the_latest_50_oldest_first(chatter, befriend):
     bob.send("load_history", {"room": ROOM})
     (history,) = bob.got("chat_history")
     bodies = [m["message"] for m in history["messages"]]
+    # only the newest 50 come back, oldest first (m11 to m60)
     assert len(bodies) == sockets.HISTORY_LIMIT == 50
     assert bodies[0] == "m11" and bodies[-1] == "m60"
 
@@ -88,7 +90,7 @@ def test_group_messages_reach_members_only(chatter):
     alice, bob, carol = chatter("Alice1"), chatter("Bobby1"), chatter("Carol1")
     alice.send("join", {"room": "group_fun"})
     bob.send("join", {"room": "group_fun"})
-    alice.drain(); bob.drain(); carol.drain()
+    alice.drain(); bob.drain(); carol.drain()   # ignore the join messages
     alice.send("message", {"room": "group_fun", "currMsg": "hi all"})
     assert [m["message"] for m in bob.got("received_message")] == ["hi all"]
     assert carol.got("received_message") == []
@@ -97,6 +99,7 @@ def test_group_messages_reach_members_only(chatter):
 def test_non_members_cannot_post_in_a_group(chatter):
     alice, carol = chatter("Alice1"), chatter("Carol1")
     alice.send("join", {"room": "group_fun"})
+    # Carol never joined the group
     carol.send("message", {"room": "group_fun", "currMsg": "sneaking in"})
     assert "not in that group" in carol.got("chat_error")[0]["message"]
 
@@ -108,6 +111,7 @@ def test_joining_a_group_sends_its_history_and_remembers_membership(chatter):
     bob.send("join", {"room": "group_fun"})
     (history,) = bob.got("chat_history")
     assert [m["message"] for m in history["messages"]] == ["first!"]
+    # usernames are saved in lowercase
     members = [r["username"] for r in fetch_all("SELECT username FROM group_members ORDER BY username")]
     assert members == ["alice1", "bobby1"]
 
@@ -115,6 +119,7 @@ def test_joining_a_group_sends_its_history_and_remembers_membership(chatter):
 def test_groups_come_back_in_the_sync_after_a_reconnect(chatter):
     alice = chatter("Alice1")
     alice.send("join", {"room": "group_fun"})
+    # a new tab joins, like reopening the page
     tab = alice.new_tab(join=False)
     tab.join_personal()
     assert tab.got("sync_chats")[0]["groups"] == ["group_fun"]
@@ -125,5 +130,6 @@ def test_leaving_a_group_removes_membership(chatter):
     alice.send("join", {"room": "group_fun"})
     alice.send("leave", {"room": "group_fun"})
     assert fetch_one("SELECT count(*) AS n FROM group_members")["n"] == 0
+    # after leaving she is no longer a member, so she cannot post
     alice.send("message", {"room": "group_fun", "currMsg": "still here?"})
     assert alice.got("chat_error")

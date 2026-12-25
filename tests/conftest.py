@@ -48,13 +48,15 @@ def _ensure_test_database():
 
 _ensure_test_database()
 
-from run import app                                  
-from server.extensions import socketio, redis_client        
-from server.db import execute, run_migrations               
+# imported after the settings above, so the app uses the test database and Redis
+from run import app
+from server.extensions import socketio, redis_client
+from server.db import execute, run_migrations
 
 PASSWORD = "secret123"
 
 
+# bcrypt is slow on purpose, so use fewer rounds in tests
 @pytest.fixture(scope="session", autouse=True)
 def fast_bcrypt():
     real_gensalt = bcrypt.gensalt
@@ -89,6 +91,7 @@ def register():
     return _register
 
 
+# same room name the server uses: private_ plus both names, lowercase and sorted
 def private_room(a, b):
     return "private_" + "_".join(sorted([a.lower(), b.lower()]))
 
@@ -100,10 +103,11 @@ class Chatter:
         self._inbox = []
         registry.append(self)
 
+    # same as the browser calling socket.emit(event, data)
     def send(self, event, data=None):
         self.sio.emit(event, *([] if data is None else [data]))
 
-    # join your own room
+    # join your own room (that is how you get chat requests)
     def join_personal(self):
         self.send("join", {"room": self.name.lower()})
 
@@ -127,6 +131,7 @@ class Chatter:
             tab.drain()
         return tab
 
+    # disconnect, like closing the tab
     def close(self):
         if self.sio.is_connected():
             self.sio.disconnect()
@@ -146,6 +151,7 @@ def chatter(register):
         return person
 
     yield _chatter
+    # after the test, disconnect everyone
     for person in registry:
         person.close()
 

@@ -1,26 +1,36 @@
 services:
+  # fast in-memory store for presence (who's online) and rate limits
   redis:
     image: redis:alpine
     container_name: chat-redis
     ports:
       - "6379:6379"
+    # cap memory at 256mb; when full, drop the least recently used keys
     command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
     volumes:
+      # keeps the data when the container restarts
       - redis_data:/data
 
+  # main database: users, messages and chats
   postgres:
     image: postgres:16-alpine
     container_name: chat-postgres
+    # starts again after a reboot, unless you stopped it yourself
     restart: unless-stopped
+    # only used the first time the container starts, to create the user and database
+    # keep in sync with DATABASE_URL in server/.env
     environment:
       POSTGRES_USER: chatuser
       POSTGRES_PASSWORD: chatpass
       POSTGRES_DB: chatapp
     ports:
+      # host port : container port
       - "5432:5432"
     volumes:
+      # keeps the database when the container restarts
       - postgres_data:/var/lib/postgresql/data
 
+# named volumes, managed by Docker
 volumes:
   redis_data:
   postgres_data:

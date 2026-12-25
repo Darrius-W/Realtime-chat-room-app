@@ -30,6 +30,10 @@ def create_app():
     from server.routes import auth_bp
     app.register_blueprint(auth_bp) # register URL endpoints like login/signup for use
 
+    # /health checks that Postgres and Redis are both answering
+    from server.health import health_bp
+    app.register_blueprint(health_bp)
+
     # Load the socket event handlers, so the server listens for chat events however it is started
     from server import sockets  # noqa: F401
 

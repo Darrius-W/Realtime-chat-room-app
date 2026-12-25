@@ -11,10 +11,11 @@ __all__ = ['DBError', 'init_pool', 'run_migrations', 'transaction', 'fetch_one',
 
 logger = logging.getLogger(__name__)
 
+# set by init_pool()
 _pool = None
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
-MIGRATION_NAME = re.compile(r"^\d{3}_[a-z0-9_]+\.sql$")
+MIGRATION_NAME = re.compile(r"^\d{3}_[a-z0-9_]+\.sql$")     # three digits, then lowercase words, like 002_add_unread.sql
 MIGRATION_LOCK_ID = 727001      # any fixed number, every server uses the same one
 
 
@@ -36,7 +37,9 @@ def init_pool(url, minconn=1, maxconn=10):
 # and returns their names. Everything from one startup is saved together or not at all.
 # Files can't use CREATE INDEX CONCURRENTLY because they run in a transaction.
 def run_migrations(directory=None):
+    # every .sql file in the folder, in number order
     files = sorted(Path(directory or MIGRATIONS_DIR).glob("*.sql"))
+    # check every name before touching the database
     for path in files:
         if not MIGRATION_NAME.match(path.name):
             raise RuntimeError(f"Bad migration file name '{path.name}'. Use a name like 002_add_something.sql")
@@ -54,9 +57,11 @@ def run_migrations(directory=None):
             )
             """
         )
+        # what has already been applied: {file name: checksum}
         cur.execute("SELECT name, checksum FROM schema_migrations")
         done = {row["name"]: row["checksum"] for row in cur.fetchall()}
 
+        # a file that was applied before but is gone from the folder
         missing = sorted(set(done) - {path.name for path in files})
         if missing:
             raise RuntimeError(f"Migration file(s) already applied but now missing: {', '.join(missing)}")
@@ -66,6 +71,7 @@ def run_migrations(directory=None):
             sql = path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
             checksum = hashlib.sha256(sql.encode("utf-8")).hexdigest()
 
+            # already applied: the file must still match what was run
             if path.name in done:
                 if done[path.name] != checksum:
                     raise RuntimeError(
@@ -74,6 +80,7 @@ def run_migrations(directory=None):
                     )
                 continue
 
+            # new file: run it, then record it
             cur.execute(sql)
             cur.execute(
                 "INSERT INTO schema_migrations (name, checksum) VALUES (%s, %s)",
@@ -94,9 +101,11 @@ def transaction():
             yield cur
         conn.commit()
     except Exception:
+        # something failed, so undo everything from this block
         conn.rollback()
         raise
     finally:
+        # always hand the connection back
         _pool.putconn(conn)
 
 

@@ -5,6 +5,7 @@ on:
   push:
   pull_request:
 
+# the workflow only needs to read the code
 permissions:
   contents: read
 
@@ -22,6 +23,7 @@ jobs:
           POSTGRES_DB: chatapp
         ports:
           - 5432:5432
+        # do not start the tests until Postgres answers
         options: >-
           --health-cmd "pg_isready -U chatuser"
           --health-interval 5s
@@ -31,6 +33,7 @@ jobs:
         image: redis:alpine
         ports:
           - 6379:6379
+        # do not start the tests until Redis answers
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s
@@ -38,18 +41,23 @@ jobs:
           --health-retries 10
 
     steps:
+      # download the repo's code
       - uses: actions/checkout@v4
 
+      # install Python and reuse pip downloads between runs
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: requirements*.txt
 
+      # requirements-dev.txt adds pytest
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
           pip install -r requirements-dev.txt
 
+      # conftest.py creates the chatapp_test database itself and uses Redis db 1,
+      # so no extra settings are needed here
       - name: Run tests
         run: python -m pytest -v
